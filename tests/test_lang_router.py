@@ -27,11 +27,11 @@ def router(model, **kw):
 # Inventory / routing
 # --------------------------------------------------------------------------------------
 
-def test_language_inventory_is_the_documented_18():
-    assert len(API_LANGS) == 18
+def test_language_inventory_is_the_documented_41():
+    assert len(API_LANGS) == 41
     assert BASE_LANGS == {"en", "zh"}
-    assert len(ADAPTER_LANGS) == 16
-    assert "ja" in ADAPTER_LANGS and "sv" in ADAPTER_LANGS
+    assert len(ADAPTER_LANGS) == 39
+    assert "ja" in ADAPTER_LANGS and "sv" in ADAPTER_LANGS and "hu" in ADAPTER_LANGS and "hi" in ADAPTER_LANGS
     assert not (BASE_LANGS & ADAPTER_LANGS)
 
 
@@ -139,7 +139,9 @@ def test_han_script_fallback_never_leaks_into_other_branches(fake_model):
 
 
 @pytest.mark.parametrize("char,lang", [
-    ("ҡ", "ba"), ("ғ", "ba"), ("ҙ", "ba"), ("ҫ", "ba"),
+    ("ҡ", "ba"), ("ҙ", "ba"), ("ҫ", "ba"),
+    ("қ", "kk"), ("ұ", "kk"),
+    ("ђ", "sr"), ("љ", "sr"), ("њ", "sr"), ("ћ", "sr"), ("џ", "sr"),
     ("җ", "tt"),
     ("ў", "be"),
     ("ї", "uk"), ("є", "uk"), ("ґ", "uk"),
@@ -151,12 +153,33 @@ def test_unique_cyrillic_markers_hard_override(char, lang, no_model):
     assert router(no_model).decide(text.upper()) == lang
 
 
-@pytest.mark.parametrize("char", list("әөүңһі"))
+@pytest.mark.parametrize("char", list("әөүңһіғ"))
 def test_shared_cyrillic_markers_do_not_decide(char, fake_model):
-    # These misrouted 865/1200 tt rows when they were allowed to hard-decide.
+    # Shared markers (incl. ғ shared between ba and kk) must fall through to GlotLID.
     m = fake_model([("rus_Cyrl", 0.8), ("tat_Cyrl", 0.2)])
     assert router(m).decide(f"текст {char} текст") == "ru"
     assert m.calls, "shared markers must fall through to the detector"
+
+
+@pytest.mark.parametrize("text,lang", [
+    ("오늘 아침에는 맑은 하늘", "ko"),
+    ("Το ήσυχο πρωινό φως", "el"),
+    ("เช้าวันนี้อากาศแจ่มใสมาก", "th"),
+    ("सुबह की शांत हवा में", "hi"),
+    ("در یک صبح آرام پاییزی، پژواک گمشده", "fa"),
+])
+def test_unique_v3_scripts_decide_without_lid(text, lang, no_model):
+    assert router(no_model).decide(text) == lang
+
+
+def test_arabic_branch_uses_lid_without_persian_markers(fake_model):
+    m = fake_model([("arb_Arab", 0.9), ("fas_Arab", 0.1)])
+    assert router(m).decide("في صباح هادئ وجميل") == "ar"
+    m = fake_model([("fas_Arab", 0.8), ("arb_Arab", 0.2)])
+    assert router(m).decide("در یک صبح آرام") == "fa"
+    # Egyptian Arabic dialect maps to ar
+    m = fake_model([("arz_Arab", 0.9), ("fas_Arab", 0.1)])
+    assert router(m).decide("ازيك يا صاحبي عامل ايه") == "ar"
 
 
 def test_cyrillic_branch_is_restricted_to_cyrillic_languages(fake_model):
@@ -179,8 +202,11 @@ def test_cyrillic_wins_over_han_when_both_present(fake_model):
 # --------------------------------------------------------------------------------------
 
 def test_latin_branch_restricted_argmax(fake_model):
-    m = fake_model([("nno_Latn", 0.6), ("swe_Latn", 0.35), ("eng_Latn", 0.05)])
+    m = fake_model([("glg_Latn", 0.6), ("swe_Latn", 0.35), ("eng_Latn", 0.05)])
     assert router(m).decide("Det var en gang en katt") == "sv"
+    # Norwegian Nynorsk (nno_Latn) is now served under "no" in v3!
+    m2 = fake_model([("nno_Latn", 0.6), ("swe_Latn", 0.35), ("eng_Latn", 0.05)])
+    assert router(m2).decide("Det var en gang en katt") == "no"
 
 
 def test_low_confidence_latin_falls_back_to_message_dominant(fake_model):
@@ -313,3 +339,33 @@ def test_real_model_junk(glotlid_router, text):
 def test_real_model_routes_views(glotlid_router):
     assert glotlid_router.route(glotlid_router.decide("How are you doing today?")) == "base"
     assert glotlid_router.route(glotlid_router.decide("Как у тебя сегодня дела?")) == "adapter"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("text,lang", [
+    ("A zöld erdő szélén egy különös, őszi szél fúj.", "hu"),
+    ("Într-o dimineață liniștită de toamnă, străzile orașului erau pline.", "ro"),
+    ("Tänä iltana järven pinta on täysin tyyni ja lämmin tuuli puhaltaa.", "fi"),
+    ("Det er en dejlig dag ved kysten, hvor bølgerne langsomt ruller ind.", "da"),
+    ("Fjellene står høye og stille under den klare himmelen i dag.", "no"),
+    ("Na obali mora puhao je lagani večernji vjetar dok su se čuli valovi.", "hr"),
+    ("V tichom horskom údolí sa ráno rozprestiera jemná hmla nad lúkami.", "sk"),
+    ("Po dolgem dnevu v hribih smo se končno ustavili ob mirnem jezeru.", "sl"),
+    ("Вътре в старата къща беше топло и уютно, а навън валеше дъжд.", "bg"),
+    ("Да ли можеш да ми објасниш како функционише овај нови систем?", "sr"),
+    ("Ankstų rytą virš ramios upės pakilo baltas rūkas.", "lt"),
+    ("Klusajā pievakares gaismā pār zaļajām pļavām nolaidās migla.", "lv"),
+    ("Õhtune tuul liikus vaikselt üle põldude, kui päike metsa taha vajus.", "et"),
+    ("Aquella tarda tranquil·la de primavera, el vent suau bufava sobre els carrers.", "ca"),
+    ("Pada pagi yang cerah itu, angin laut berhembus pelan di sepanjang pantai.", "id"),
+    ("Кең далада таңертеңгі самал жел есіп, алыстағы таулар көрінді.", "kk"),
+    ("오늘 아침에는 맑은 하늘 아래 시원한 바람이 불었습니다.", "ko"),
+    ("Το ήσυχο πρωινό φως γέμισε το μικρό δωμάτιο.", "el"),
+    ("Buổi sáng mùa thu thật trong lành và dịu mát.", "vi"),
+    ("در یک صبح آرام پاییزی، نسیم خنکی از میان درختان می‌وزید.", "fa"),
+    ("في صباح هادئ وجميل، كانت الشمس تشرق ببطء فوق المدينة.", "ar"),
+    ("เช้าวันนี้อากาศแจ่มใสมาก ลมพัดเย็นสบาย", "th"),
+    ("सुबह की शांत हवा में पहाड़ों के पीछे से सूरज निकल रहा था।", "hi"),
+])
+def test_real_model_v3_23_languages(glotlid_router, text, lang):
+    assert glotlid_router.decide(text) == lang

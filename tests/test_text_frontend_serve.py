@@ -199,6 +199,9 @@ def test_codes_are_case_insensitive():
 @pytest.mark.parametrize("lang", [
     "en", "zh", "ja", "ru", "uk", "be", "ba", "tt",
     "de", "fr", "es", "it", "pt", "pl", "tr", "nl", "cs", "sv",
+    "hu", "ro", "fi", "da", "no", "hr", "sk", "sl", "bg", "sr",
+    "lt", "lv", "et", "ca", "id", "kk", "ko", "el", "vi", "fa",
+    "ar", "th", "hi",
 ])
 def test_every_api_language_has_a_spec_and_a_hint(lang):
     assert spec_for(lang).code == lang
@@ -264,3 +267,37 @@ def test_frontend_v1_flag_off_keeps_legacy_behavior(monkeypatch):
     assert "İ" not in sanitize("misin", "tr")
     assert "–" in sanitize("опір – як", "uk")
     assert sanitize('"Czy możemy?"', "pl").startswith('"')
+
+
+# ---------------------------------------------------------------------------------------
+# v3 language-specific frontend rules
+# ---------------------------------------------------------------------------------------
+
+def test_v3_serbian_cyrillic_to_latin_fold():
+    out = sanitize("Да ли можеш да ми објасниш?", "sr")
+    assert out == "Da li možeš da mi objasniš?"
+
+
+def test_v3_catalan_geminated_l_preserved():
+    out = sanitize("Aquella tarda tranquil·la", "ca")
+    assert "tranquil·la" in out
+
+
+def test_v3_hindi_danda_and_native_digits():
+    out = sanitize("सुबह के ५ बजे सूरज निकला।", "hi")
+    assert "।" not in out
+    assert out.endswith(".")
+    assert "5" in out
+
+
+def test_v3_persian_zwnj_preserved_and_tatweel_stripped():
+    out = sanitize("می‌خواهم کـتاب بخوانم", "fa")
+    assert "\u200c" in out
+    assert "\u0640" not in out
+
+
+def test_v3_combining_marks_preserved_on_non_latin_cyrillic():
+    # Devanagari matras, Thai tone marks, Arabic harakat, Greek accents must never be stripped.
+    assert sanitize("सुबह", "hi") == "सुबह"
+    assert sanitize("เช้าวันนี้", "th") == "เช้าวันนี้"
+    assert sanitize("πρωινό", "el") == "πρωινό"

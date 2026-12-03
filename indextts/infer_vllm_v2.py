@@ -72,6 +72,20 @@ VIEW_PRIVATE_CHILDREN = ("gpt", "text_embedding", "text_head")
 _ALPHA_WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
 
 
+def _extract_lang_tags(tokenizer):
+    """Scan a TextTokenizer's SentencePiece model for <|lang:xx|> CONTROL pieces."""
+    sp = getattr(tokenizer, "sp_model", None)
+    if sp is None:
+        return {}
+    tags = {}
+    for idx in range(sp.GetPieceSize()):
+        piece = sp.IdToPiece(idx)
+        if piece.startswith("<|lang:") and piece.endswith("|>") and sp.IsControl(idx):
+            code = piece[len("<|lang:"):-len("|>")].lower()
+            tags[code] = idx
+    return tags
+
+
 class GptView:
     """One routing target: a torch UnifiedVoice (which owns its own vLLM engine and
     sampling params) plus the tokenizer of the model dir it was built from.
@@ -86,6 +100,21 @@ class GptView:
         self.model = model
         self.tokenizer = tokenizer
         self.model_dir = model_dir
+        self.lang_tag_map = _extract_lang_tags(tokenizer)
+        if self.lang_tag_map:
+            logger.info(
+                f">> [{name}] detected {len(self.lang_tag_map)} <|lang:xx|> control tags "
+                f"(ids {min(self.lang_tag_map.values())}..{max(self.lang_tag_map.values())})"
+            )
+
+    def lang_tag_id(self, lang):
+        """Return the <|lang:xx|> CONTROL token id for `lang`, or None if absent."""
+        if not lang or not self.lang_tag_map:
+            return None
+        key = str(lang).strip().lower().replace("_", "-")
+        if key == "sv-se":
+            key = "sv"
+        return self.lang_tag_map.get(key)
 
     def __repr__(self):
         return f"GptView(name={self.name!r}, model_dir={self.model_dir!r})"
@@ -290,6 +319,7 @@ class IndexTTS2:
         self._route = None
         self._sanitize = None
         self._lang_hint = None
+        self._re_non_latin = None
         if self.dual_mode:
             if not lid_model_path:
                 raise ValueError("dual-engine routing requires lid_model_path (GlotLID model.bin)")
@@ -300,9 +330,15 @@ class IndexTTS2:
             from indextts.text_frontend_serve import tokenizer_language_hint as _lang_hint
             self.router = _lang_router.LangRouter(lid_model_path)
             self._route = getattr(self.router, "route", None) or _lang_router.route
+            self._re_non_latin = getattr(_lang_router, "RE_NON_LATIN_SCRIPT", None)
             self._sanitize = _sanitize
             self._lang_hint = _lang_hint
             logger.info(f">> language router ready (GlotLID: {lid_model_path})")
+
+        # Prepend <|lang:xx|> CONTROL token on adapter view when present in bpe.model.
+        # "auto" (default) enables automatically for v3 (39 tags) and stays off for v1/v2 (0 tags).
+        _lt_env = os.environ.get("ADAPTER_LANG_TAG", "auto").strip().lower()
+        self.use_lang_tag = _lt_env not in ("0", "false", "off", "no")
 
         cfg_path = os.path.join(primary_dir, "config.yaml")
         self.cfg = OmegaConf.load(cfg_path)
@@ -344,11 +380,17 @@ class IndexTTS2:
                 # the untouched base weights (measured: +57 ms/clip EN, +658 ms/clip
                 # adapter langs at bs=1, saves 1.7 GiB + unifies the KV pool).
                 # The torch-side views stay two independent UnifiedVoice objects.
+                peft_rank = 128
+                peft_cfg_path = os.path.join(str(self.lora_peft_dir), "adapter_config.json")
+                if os.path.isfile(peft_cfg_path):
+                    with open(peft_cfg_path, "r", encoding="utf-8") as _f:
+                        peft_rank = max(128, int(json.load(_f).get("r", 128)))
                 base_engine = _build_gpt_engine(
                     base_model_dir, gpu_memory_utilization,
                     (base_kv_cache_memory_bytes or 0) + (adapter_kv_cache_memory_bytes or 0)
                     or kv_cache_memory_bytes,
                     enable_lora=True,
+                    max_lora_rank=peft_rank,
                 )
                 adapter_engine = base_engine
             elif self.dual_mode:
@@ -601,6 +643,8 @@ class IndexTTS2:
                     "backend": "cuda",
                     "vram_mib": vram_mib,
                     "model_dir": view.model_dir,
+                    "vocab_size": view.tokenizer.vocab_size,
+                    "lang_tags": len(view.lang_tag_map),
                 }
         else:
             for name, view in self.views.items():
@@ -610,6 +654,8 @@ class IndexTTS2:
                 except Exception as ex:
                     status[name] = {"running": None, "errored": None, "error": str(ex)}
                 status[name]["model_dir"] = view.model_dir
+                status[name]["vocab_size"] = view.tokenizer.vocab_size
+                status[name]["lang_tags"] = len(view.lang_tag_map)
         if self.qwen_emo is not None:
             engine = self.qwen_emo.model
             try:
@@ -921,7 +967,7 @@ class IndexTTS2:
         if not self._plan_sentences(text, language, max_text_tokens_per_sentence):
             raise ValueError("no speakable content")
 
-    def _fit_text_budget(self, view, orig_text, token_ids, max_text_tokens_per_sentence):
+    def _fit_text_budget(self, view, orig_text, token_ids, max_text_tokens_per_sentence, reserve_tokens=0):
         """Cut (text, token_ids) down to pieces the GPT can actually embed.
 
         Chunk lengths are measured on un-normalized text, but synthesis encodes
@@ -933,6 +979,8 @@ class IndexTTS2:
         answers 200. So the budget is enforced here, not warned about.
         """
         budget = getattr(view.model, "max_text_tokens", None)
+        if budget is not None:
+            budget = max(1, int(budget) - int(reserve_tokens))
         if not budget or len(token_ids) <= budget:
             return [(orig_text, token_ids)]
 
@@ -996,13 +1044,14 @@ class IndexTTS2:
         decisions = [None] * len(sentences)
         dominant = None
         for i, sentence in enumerate(sentences):
-            if len(_ALPHA_WORD_RE.findall(sentence)) >= 3:
+            has_non_latin = bool(self._re_non_latin and self._re_non_latin.search(sentence))
+            if len(_ALPHA_WORD_RE.findall(sentence)) >= 3 or has_non_latin:
                 lang = self.router.decide(sentence, forced=forced, message_dominant=dominant)
                 decisions[i] = lang
                 if dominant is None and lang is not None:
                     dominant = lang
         for i, sentence in enumerate(sentences):
-            if decisions[i] is None and len(_ALPHA_WORD_RE.findall(sentence)) < 3:
+            if decisions[i] is None:
                 decisions[i] = self.router.decide(
                     sentence, forced=forced or dominant, message_dominant=dominant)
 
@@ -1045,8 +1094,12 @@ class IndexTTS2:
                         f">> [{view.name}] chunk is {len(token_ids)} tokens, over the "
                         f"{max_text_tokens_per_sentence} split budget: {orig_text!r}"
                     )
+                tag_id = view.lang_tag_id(lang) if getattr(self, "use_lang_tag", True) else None
+                reserve = 1 if tag_id is not None else 0
                 for chunk_text, chunk_ids in self._fit_text_budget(
-                        view, orig_text, token_ids, max_text_tokens_per_sentence):
+                        view, orig_text, token_ids, max_text_tokens_per_sentence, reserve_tokens=reserve):
+                    if tag_id is not None:
+                        chunk_ids = [tag_id] + list(chunk_ids)
                     plans.append({"text": chunk_text, "language": lang, "view": view,
                                   "token_ids": chunk_ids})
         return plans

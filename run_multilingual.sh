@@ -36,10 +36,12 @@ export S2MEL_BF16="${S2MEL_BF16:-1}"
 export TTS_STREAMS="${TTS_STREAMS:-1}"
 
 # Adapter checkpoint + matching text front-end (flip together).
+# Instant rollback to v2:
+#   ADAPTER_MODEL=lora_v2_step12000 LORA_PEFT=lora_peft_v2_step12000 TEXT_FRONTEND_V2=1
 # Instant rollback to v1:
 #   ADAPTER_MODEL=lora_step12000 LORA_PEFT=lora_peft_step12000 TEXT_FRONTEND_V2=0
-ADAPTER_MODEL="${ADAPTER_MODEL:-lora_v2_step12000}"
-LORA_PEFT="${LORA_PEFT:-lora_peft_v2_step12000}"
+ADAPTER_MODEL="${ADAPTER_MODEL:-lora_v3_step24000}"
+LORA_PEFT="${LORA_PEFT:-lora_peft_v3_step24000}"
 export TEXT_FRONTEND_V2="${TEXT_FRONTEND_V2:-1}"
 
 # --single_engine_lora is the production mode (UNPACK.md): ONE vLLM engine holds

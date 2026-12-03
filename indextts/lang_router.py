@@ -48,44 +48,72 @@ from typing import Iterable, Optional, Sequence, Tuple
 # Language inventory
 # --------------------------------------------------------------------------------------
 
-#: Every code the API accepts, canonical two-letter form.
+#: Every code the API accepts, canonical two-letter form (41 languages: 2 base + 39 adapter).
 API_LANGS: Tuple[str, ...] = (
     "en", "zh", "ja", "ru", "uk", "be", "ba", "tt",
     "de", "fr", "es", "it", "pt", "pl", "tr", "nl", "cs", "sv",
+    # v3 expansion (23 languages)
+    "hu", "ro", "fi", "da", "no", "hr", "sk", "sl", "bg", "sr",
+    "lt", "lv", "et", "ca", "id", "kk", "ko", "el", "vi", "fa",
+    "ar", "th", "hi",
 )
 
 #: Languages served by the PRISTINE base view (original tokenizer, 12001-row embedding).
 BASE_LANGS = frozenset({"en", "zh"})
-#: Languages served by the LoRA-merged adapter view (extended tokenizer, 16239 rows).
+#: Languages served by the LoRA-merged adapter view (extended tokenizer, 20506 rows in v3).
 ADAPTER_LANGS = frozenset(set(API_LANGS) - BASE_LANGS)
 
 #: Branch label sets. Order is documentation only -- restriction is an argmax over the set.
-LATIN_LANGS: Tuple[str, ...] = ("en", "de", "fr", "es", "it", "pt", "pl", "tr", "nl", "cs", "sv")
-CYRILLIC_LANGS: Tuple[str, ...] = ("ru", "uk", "be", "ba", "tt")
+LATIN_LANGS: Tuple[str, ...] = (
+    "en", "de", "fr", "es", "it", "pt", "pl", "tr", "nl", "cs", "sv",
+    "hu", "ro", "fi", "da", "no", "hr", "sk", "sl", "sr", "lt", "lv",
+    "et", "ca", "id", "vi",
+)
+CYRILLIC_LANGS: Tuple[str, ...] = ("ru", "uk", "be", "ba", "tt", "bg", "kk", "sr")
+ARABIC_LANGS: Tuple[str, ...] = ("ar", "fa")
 HAN_LANGS: Tuple[str, ...] = ("ja", "zh")
 
-#: Aliases accepted from callers (BCP-47-ish tags, the training-side "sv-SE").
-_ALIASES = {"sv-se": "sv", "zh-cn": "zh", "zh-hans": "zh", "zh-hant": "zh", "jp": "ja"}
+#: Aliases accepted from callers (BCP-47-ish tags, the training-side "sv-SE", nb/nn -> no).
+_ALIASES = {
+    "sv-se": "sv", "zh-cn": "zh", "zh-hans": "zh", "zh-hant": "zh", "jp": "ja",
+    "nb": "no", "nn": "no", "sr-latn": "sr", "sr-cyrl": "sr",
+}
 
 #: Values of the API `language` field that mean "no forcing".
 AUTO_TOKENS = frozenset({"", "auto", "none", "detect"})
 
-# GlotLID v3 emits FLORES-style labels.
+# GlotLID v3 emits FLORES-style labels (verified against model.bin's 2102-label inventory).
 #
-# CAREFUL: GlotLID v3 has NO `zho_*` label at all -- Mandarin is `cmn_Hani`, and the other
-# Sinitic varieties are `yue_Hani`, `wuu_Hani`, `lzh_Hani`, ... (verified against the
-# model's own 2102-label inventory). `eval/lid/score_detectors.py` uses the NLLB/FLORES
-# spelling `zho_Hans` for every fasttext candidate, which simply never matches for GlotLID;
-# that went unnoticed because the 21k benchmark contains no Chinese rows. Left uncorrected
-# it sends EVERY Chinese sentence to `ja` -- i.e. to the adapter view. `zho_Hans/Hant` are
-# kept below as forward-compat for models that do use them.
+# CAREFUL: GlotLID v3 uses non-obvious codes for several languages:
+#   - Mandarin: `cmn_Hani` (NO `zho_*`)
+#   - Norwegian: `nob_Latn` / `nno_Latn` (NO `nor_*`)
+#   - Latvian: `lvs_Latn` (NO `lav_*`)
+#   - Estonian: `ekk_Latn` (NO `est_*`)
+#   - Persian: `fas_Arab` (NO `pes_*` / `prs_*`)
+#   - Arabic: `arb_Arab` + regional varieties (`arz/apc/ars/ary/acm/ajp_Arab`, NO `ara_*`)
+# Forward-compat aliases (`zho_Hans/Hant`, `lav_Latn`, `est_Latn`, `pes_Arab`, `prs_Arab`,
+# `ara_Arab`) are kept alongside the verified GlotLID v3 labels.
 _FLORES_LABELS = {
+    # Base + v1/v2 18 languages
     "eng_Latn": "en", "deu_Latn": "de", "fra_Latn": "fr", "spa_Latn": "es",
     "ita_Latn": "it", "por_Latn": "pt", "pol_Latn": "pl", "tur_Latn": "tr",
     "nld_Latn": "nl", "ces_Latn": "cs", "swe_Latn": "sv", "rus_Cyrl": "ru",
     "ukr_Cyrl": "uk", "bel_Cyrl": "be", "bak_Cyrl": "ba", "tat_Cyrl": "tt",
     "jpn_Jpan": "ja",
     "cmn_Hani": "zh", "zho_Hans": "zh", "zho_Hant": "zh",
+    # v3 23 languages
+    "hun_Latn": "hu", "ron_Latn": "ro", "fin_Latn": "fi", "dan_Latn": "da",
+    "nob_Latn": "no", "nno_Latn": "no",
+    "hrv_Latn": "hr", "slk_Latn": "sk", "slv_Latn": "sl",
+    "bul_Cyrl": "bg", "srp_Latn": "sr", "srp_Cyrl": "sr",
+    "lit_Latn": "lt", "lvs_Latn": "lv", "lav_Latn": "lv",
+    "ekk_Latn": "et", "est_Latn": "et",
+    "cat_Latn": "ca", "ind_Latn": "id", "kaz_Cyrl": "kk",
+    "kor_Hang": "ko", "ell_Grek": "el", "vie_Latn": "vi",
+    "fas_Arab": "fa", "pes_Arab": "fa", "prs_Arab": "fa",
+    "arb_Arab": "ar", "arz_Arab": "ar", "apc_Arab": "ar", "ars_Arab": "ar",
+    "ary_Arab": "ar", "acm_Arab": "ar", "ajp_Arab": "ar", "ara_Arab": "ar",
+    "tha_Thai": "th", "hin_Deva": "hi",
 }
 #: `__label__xxx_Yyyy` -> API code.
 LABEL_TO_LANG = {f"__label__{label}": code for label, code in _FLORES_LABELS.items()}
@@ -100,25 +128,39 @@ _HAN_SCRIPT_SUFFIX = "_Hani"
 _NON_LANGUAGE_PREFIXES = ("__label__zxx", "__label__und")
 
 # --------------------------------------------------------------------------------------
-# Script gate (verbatim from eval/lid/score_detectors.py -- these ranges produced 98.70%)
+# Script gate
 # --------------------------------------------------------------------------------------
 
-# Hiragana (U+3040-309F) + katakana (U+30A0-30FF), exactly as measured, plus halfwidth
-# katakana (U+FF66-FF9D) which is Japanese-only too and reaches us un-NFKC'd from the API.
-# Deliberately NOT the CJK Symbols and Punctuation block: 、。「」 are Chinese punctuation
-# as much as Japanese.
+# Hiragana (U+3040-309F) + katakana (U+30A0-30FF) + halfwidth katakana (U+FF66-FF9D).
+# Deliberately NOT the CJK Symbols and Punctuation block: 、。「」 are shared with Chinese.
 RE_KANA = re.compile(r"[぀-ヿｦ-ﾝ]")
+RE_HANGUL = re.compile(r"[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]")
+RE_GREEK = re.compile(r"[\u0370-\u03FF\u1F00-\u1FFF]")
+RE_THAI = re.compile(r"[\u0E00-\u0E7F]")
+RE_DEVA = re.compile(r"[\u0900-\u097F]")
+RE_ARAB = re.compile(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]")
 RE_HAN = re.compile(r"[一-鿿]")
 RE_CYR = re.compile(r"[Ѐ-ӿ]")
-RE_LAT = re.compile(r"[a-zA-Z]")
+RE_LAT = re.compile(r"[a-zA-Z\u00C0-\u024F\u1E00-\u1EFF]")
+RE_NON_LATIN_SCRIPT = re.compile(
+    r"[぀-ヿｦ-ﾝ\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F"
+    r"\u0370-\u03FF\u1F00-\u1FFF\u0E00-\u0E7F\u0900-\u097F"
+    r"\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF"
+    r"一-鿿Ѐ-ӿ]"
+)
 _RE_WORD_CHAR = re.compile(r"\w", re.UNICODE)
 
-# UNIQUE marker chars only -- hard overrides. Shared chars (ә ө ү ң һ for ba/tt, і for
-# uk/be) must NOT decide; see the module docstring.
-BA_ONLY = frozenset("ҡғҙҫ")
+# UNIQUE marker chars only -- hard overrides.
+# CAREFUL: shared Cyrillic letters (ә ө ү ң һ ғ for ba/tt/kk, і for uk/be/kk) MUST NOT
+# hard-decide -- `ғ` was moved out of BA_ONLY when Kazakh (`kk`) was added in v3.
+SR_CYR_ONLY = frozenset("ђјљњћџ")
+KK_ONLY = frozenset("құ")
+BA_ONLY = frozenset("ҡҙҫ")
 TT_ONLY = frozenset("җ")
 BE_ONLY = frozenset("ў")
 UK_ONLY = frozenset("їєґ")
+# Unique Persian letters absent from MSA Arabic.
+FA_ONLY = frozenset("پچژگ")
 
 
 def normalize_code(lang: str) -> Optional[str]:
@@ -267,20 +309,37 @@ class LangRouter:
         t = text or ""
         low = t.lower()
 
-        # 1. Any kana is decisive: no other language uses it.
+        # 1. Single-language unique scripts: decisive without any LID call.
         if RE_KANA.search(low):
             return "ja"
+        if RE_HANGUL.search(low):
+            return "ko"
+        if RE_GREEK.search(low):
+            return "el"
+        if RE_THAI.search(low):
+            return "th"
+        if RE_DEVA.search(low):
+            return "hi"
+
+        # 2. Perso-Arabic script: unique Persian markers win; otherwise GlotLID {ar, fa}.
+        if RE_ARAB.search(low):
+            if set(low) & FA_ONLY:
+                return "fa"
+            return self._detect(t, ARABIC_LANGS, default="ar")
 
         has_cyr = RE_CYR.search(low)
 
-        # 2. Han without kana (and without Cyrillic): ja vs zh is GlotLID's call.
+        # 3. Han without kana (and without Cyrillic): ja vs zh is GlotLID's call.
         if RE_HAN.search(low) and not has_cyr:
             return self._detect(t, HAN_LANGS, default="zh")
 
-        # 3. Unique Cyrillic markers hard-override; 4. the rest go to GlotLID.
-        #    Marker order matches the reference implementation.
+        # 4. Unique Cyrillic markers hard-override; 5. the rest go to GlotLID.
         if has_cyr:
             chars = set(low)
+            if chars & SR_CYR_ONLY:
+                return "sr"
+            if chars & KK_ONLY:
+                return "kk"
             if chars & TT_ONLY:
                 return "tt"
             if chars & BA_ONLY:
@@ -291,7 +350,7 @@ class LangRouter:
                 return "uk"
             return self._detect(t, CYRILLIC_LANGS, default="ru")
 
-        # 5. Pure Latin: GlotLID restricted to the 11 Latin languages, with a confidence
+        # 6. Pure Latin: GlotLID restricted to the 26 Latin languages, with a confidence
         #    floor because 3-word fragments are frequently undecidable between them.
         if RE_LAT.search(low):
             fallback = normalize_code(message_dominant) or "en"
@@ -299,9 +358,8 @@ class LangRouter:
                 t, LATIN_LANGS, default=fallback, min_confidence=self.latin_confidence_threshold
             )
 
-        # 6. No letter in any script we serve: punctuation/emoji/digits-only, or a script
-        #    no view can tokenize (Greek, Arabic, ...). Either way §5.2 drops the sentence
-        #    -- sending it to the base view would only produce <unk> garbage.
+        # 7. No letter in any script we serve: punctuation/emoji/digits-only, or an
+        #    unsupported script. Either way §5.2 drops the sentence (or rides dominant).
         return None
 
     def _detect(
@@ -337,8 +395,8 @@ class LangRouter:
 
 __all__ = [
     "API_LANGS", "BASE_LANGS", "ADAPTER_LANGS",
-    "LATIN_LANGS", "CYRILLIC_LANGS", "HAN_LANGS",
-    "LABEL_TO_LANG", "AUTO_TOKENS",
-    "BA_ONLY", "TT_ONLY", "BE_ONLY", "UK_ONLY",
+    "LATIN_LANGS", "CYRILLIC_LANGS", "ARABIC_LANGS", "HAN_LANGS",
+    "LABEL_TO_LANG", "AUTO_TOKENS", "RE_NON_LATIN_SCRIPT",
+    "BA_ONLY", "TT_ONLY", "BE_ONLY", "UK_ONLY", "KK_ONLY", "SR_CYR_ONLY", "FA_ONLY",
     "normalize_code", "LangRouter",
 ]

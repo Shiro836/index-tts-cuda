@@ -42,10 +42,14 @@ def main():
     env.setdefault("TTS_STREAMS", "1")
     env.setdefault("S2MEL_STEPS", "12")
     env.setdefault("BIGVGAN_CUDA_KERNEL", "1")
+    env.setdefault("TEXT_FRONTEND_V2", "1")
     env.setdefault(
         "INDEXTTS_BIGVGAN_PREBUILT_SO",
         "/home/forsen/repos/index-finetune/index-tts-vllm-ml/indextts/s2mel/modules/bigvgan/alias_free_activation/cuda/build/anti_alias_activation_cuda.so",
     )
+
+    adapter_model = env.get("ADAPTER_MODEL", "lora_v3_step24000")
+    lora_peft = env.get("LORA_PEFT", "lora_peft_v3_step24000")
 
     cmd = [
         sys.executable,
@@ -53,10 +57,10 @@ def main():
         "--host", "127.0.0.1",
         "--port", str(PORT),
         "--base_model_dir", f"{MODELS_ROOT}/base_pristine",
-        "--adapter_model_dir", f"{MODELS_ROOT}/lora_step12000",
+        "--adapter_model_dir", f"{MODELS_ROOT}/{adapter_model}",
         "--lid_model", f"{MODELS_ROOT}/glotlid/model.bin",
         "--single_engine_lora",
-        "--lora_peft_dir", f"{MODELS_ROOT}/lora_peft_step12000",
+        "--lora_peft_dir", f"{MODELS_ROOT}/{lora_peft}",
         "--qwen_emo_mode", "disabled",
         "--ref_cache_size", "32",
         "--mel_workers", "4",
@@ -114,6 +118,28 @@ def main():
         audio_ru, sr_ru = sf.read(io.BytesIO(base64.b64decode(c0["audio"])))
         print(f"[SMOKE] /tts_stream RU: chunks={len(chunk_lines)} sr={sr_ru} dur={len(audio_ru)/sr_ru:.2f}s lang={c0['language']} words={len(c0.get('words', []))}")
         assert sr_ru == 22050 and len(audio_ru) > 10000 and c0["language"] == "ru" and len(c0.get("words", [])) > 0
+
+        # 3. v3 new-language auto-detect & synthesis probes (if adapter has lang_tags)
+        if data["engines"]["adapter"].get("lang_tags", 0) >= 39:
+            for exp_lang, text in [
+                ("hu", "A zöld erdő szélén egy különös, őszi szél fúj."),
+                ("th", "เช้าวันนี้อากาศแจ่มใสมาก ลมพัดเย็นสบาย"),
+                ("hi", "सुबह की शांत हवा में सूरज धीरे-धीरे निकल रहा था।"),
+                ("ko", "오늘 아침에는 맑은 하늘 아래 시원한 바람이 불었습니다."),
+                ("ar", "في صباح هادئ وجميل، كانت الشمس تشرق ببطء فوق المدينة."),
+                ("sr", "Да ли можеш да ми објасниш како функционише овај нови систем?"),
+            ]:
+                st, raw = http_post("/tts_url", {
+                    "spk_audio_path": REF_WAV,
+                    "text": text,
+                    "return_segments": True,
+                })
+                assert st == 200
+                resp = json.loads(raw.decode("utf-8"))
+                audio_l, sr_l = sf.read(io.BytesIO(base64.b64decode(resp["audio"])))
+                got_lang = resp["segments"][0]["language"]
+                print(f"[SMOKE] /tts_url {exp_lang}->{got_lang}: dur={len(audio_l)/sr_l:.2f}s words={len(resp['segments'][0].get('words', []))}")
+                assert got_lang == exp_lang and sr_l == 22050 and len(audio_l) > 8000
 
         print("ALL API SMOKE TESTS PASSED!")
     finally:

@@ -166,6 +166,53 @@ _SPECS = {
                    decimal_word="virgül", percent_precedes=True),
     "sv": LangSpec("sv", "latin", "sv", "sv", "procent", {"kr": "kronor", "€": "euro", "$": "dollar"},
                    decimal_word="komma"),
+    # --- v3 expansion (23 languages) ---
+    "hu": LangSpec("hu", "latin", "hu", "hu", "százalék", {"Ft": "forint", "€": "euró", "$": "dollár"},
+                   decimal_word="egész"),
+    "ro": LangSpec("ro", "latin", "ro", "ro", "la sută", {"€": "euro", "$": "dolari", "lei": "lei"},
+                   decimal_word="virgulă"),
+    "fi": LangSpec("fi", "latin", "fi", "fi", "prosenttia", {"€": "euroa", "$": "dollaria"},
+                   decimal_word="pilkku"),
+    "da": LangSpec("da", "latin", "da", "da", "procent", {"kr": "kroner", "€": "euro", "$": "dollar"},
+                   decimal_word="komma"),
+    "no": LangSpec("no", "latin", "no", "no", "prosent", {"kr": "kroner", "€": "euro", "$": "dollar"},
+                   decimal_word="komma"),
+    "hr": LangSpec("hr", "latin", "sr", "hr", "posto", {"€": "eura", "$": "dolara"}, num_is_approximate=True,
+                   decimal_word="zarez"),
+    "sk": LangSpec("sk", "latin", "sk", "sk", "percent", {"€": "eur", "$": "dolárov"},
+                   decimal_word="celá"),
+    "sl": LangSpec("sl", "latin", "sl", "sl", "odstotkov", {"€": "evrov", "$": "dolarjev"},
+                   decimal_word="cela"),
+    "sr": LangSpec("sr", "latin", "sr", "sr", "odsto", {"€": "evra", "$": "dolara"},
+                   decimal_word="zarez"),
+    "lt": LangSpec("lt", "latin", "lt", "lt", "procentų", {"€": "eurų", "$": "dolerių"},
+                   decimal_word="kablelis"),
+    "lv": LangSpec("lv", "latin", "lv", "lv", "procenti", {"€": "eiro", "$": "dolāri"},
+                   decimal_word="komats"),
+    "et": LangSpec("et", "latin", None, "et", "protsenti", {"€": "eurot", "$": "dollarit"},
+                   decimal_word="koma"),
+    "ca": LangSpec("ca", "latin", "ca", "ca", "per cent", {"€": "euros", "$": "dòlars"},
+                   decimal_word="coma"),
+    "id": LangSpec("id", "latin", "id", "id", "persen", {"Rp": "rupiah", "$": "dolar", "€": "euro"},
+                   decimal_word="koma"),
+    "vi": LangSpec("vi", "latin", "vi", "vi", "phần trăm", {"₫": "đồng", "$": "đô la", "€": "ơ rô"},
+                   decimal_word="phẩy"),
+    "bg": LangSpec("bg", "cyrillic", None, "bg", "процента", {"лв": "лева", "€": "евро", "$": "долара"},
+                   decimal_word="цяло и"),
+    "kk": LangSpec("kk", "cyrillic", "kz", "kk", "пайыз", {"₸": "теңге", "$": "доллар", "€": "еуро"},
+                   decimal_word="бүтін"),
+    "el": LangSpec("el", "greek", None, "el", "τοις εκατό", {"€": "ευρώ", "$": "δολάρια"},
+                   decimal_word="κόμμα"),
+    "ko": LangSpec("ko", "hangul", "ko", "ko", "퍼센트", {"₩": "원", "$": "달러", "€": "유로"},
+                   decimal_word="점"),
+    "hi": LangSpec("hi", "devanagari", None, "hi", "प्रतिशत", {"₹": "रुपये", "$": "डॉलर", "€": "यूरो"},
+                   decimal_word="दशमलव"),
+    "ar": LangSpec("ar", "arabic", "ar", "ar", "بالمئة", {"$": "دولار", "€": "يورو"},
+                   decimal_word="فاصلة"),
+    "fa": LangSpec("fa", "arabic", "fa", "fa", "درصد", {"$": "دلار", "€": "یورو"},
+                   decimal_word="ممیز"),
+    "th": LangSpec("th", "thai", "th", "th", "เปอร์เซ็นต์", {"฿": "บาท", "$": "ดอลลาร์", "€": "ยูโร"},
+                   decimal_word="จุด"),
     # Base-model languages: native routes, no rewriting by us.
     "en": LangSpec("en", "latin", "en", "en"),
     "zh": LangSpec("zh", "cjk", None, "zh"),
@@ -176,7 +223,10 @@ _SPECS = {
 NATIVE_ROUTE_LANGS = {"en", "zh", "ja"}
 
 #: Caller spellings folded onto canonical codes. "sv-SE" is what data_prep used.
-_ALIASES = {"sv-se": "sv", "sv_se": "sv", "zh-cn": "zh", "zh-hans": "zh", "zh-hant": "zh", "jp": "ja"}
+_ALIASES = {
+    "sv-se": "sv", "sv_se": "sv", "zh-cn": "zh", "zh-hans": "zh", "zh-hant": "zh", "jp": "ja",
+    "nb": "no", "nn": "no", "sr-latn": "sr", "sr-cyrl": "sr",
+}
 
 
 def spec_for(lang: str) -> LangSpec:
@@ -243,7 +293,28 @@ _CYRILLIC_ALPHABET = {
     "be": set("абвгдежзйклмнопрстуфхцчшыьэюяіў"),
     "ba": set("абвгдеёжзийклмнопрстуфхцчшщъыьэюяәөүғҡңҙҫһ"),
     "tt": set("абвгдеёжзийклмнопрстуфхцчшщъыьэюяәөүҗңһ"),
+    "bg": set("абвгдежзийклмнопрстуфхцчшщъьюя"),
+    "kk": set("аәбвгғдеёжзийкқлмнңоөпрстуұүфхһцчшщъыіьэюя"),
 }
+
+# Bijective Serbian Cyrillic -> Latin transliteration (v3 Serbian was trained in Latin;
+# folding Cyrillic sr deterministically lets Serbian users type either script).
+_SR_CYR_TO_LAT = {
+    "А": "A", "а": "a", "Б": "B", "б": "b", "В": "V", "в": "v", "Г": "G", "г": "g",
+    "Д": "D", "д": "d", "Ђ": "Đ", "ђ": "đ", "Е": "E", "е": "e", "Ж": "Ž", "ж": "ž",
+    "З": "Z", "з": "z", "И": "I", "и": "i", "Ј": "J", "ј": "j", "К": "K", "к": "k",
+    "Л": "L", "л": "l", "Љ": "Lj", "љ": "lj", "М": "M", "м": "m", "Н": "N", "н": "n",
+    "Њ": "Nj", "њ": "nj", "О": "O", "о": "o", "П": "P", "п": "p", "Р": "R", "р": "r",
+    "С": "S", "с": "s", "Т": "T", "т": "t", "Ћ": "Ć", "ћ": "ć", "У": "U", "у": "u",
+    "Ф": "F", "ф": "f", "Х": "H", "х": "h", "Ц": "C", "ц": "c", "Ч": "Č", "ч": "č",
+    "Џ": "Dž", "џ": "dž", "Ш": "Š", "ш": "š",
+}
+
+# Non-ASCII decimal digits (Arabic-Indic, Extended Arabic-Indic/Persian, Devanagari, Thai) -> ASCII 0-9.
+_NATIVE_DIGITS = str.maketrans(
+    "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹०१२३४५६७८९๐๑๒๓๔๕๖๗८๙",
+    "0123456789" * 4,
+)
 # Visually identical Latin -> Cyrillic. Applied ONLY inside words that are otherwise
 # Cyrillic, so a real Latin word ("OK Google") is left alone -- at serve time it simply
 # passes through as itself.
@@ -314,7 +385,10 @@ _TR_PARTS = ["milyar", "milyon", "bin", "yüz", "doksan", "seksen", "yetmiş", "
 _TR_SPLIT_RE = re.compile("(" + "|".join(_TR_PARTS) + ")")
 
 # Languages that write "1.234,56" rather than "1,234.56".
-_DECIMAL_COMMA_LATIN = {"de", "fr", "es", "it", "pt", "pl", "cs", "nl", "tr", "sv"}
+_DECIMAL_COMMA_LATIN = {
+    "de", "fr", "es", "it", "pt", "pl", "cs", "nl", "tr", "sv",
+    "hu", "ro", "fi", "da", "no", "hr", "sk", "sl", "sr", "lt", "lv", "et", "ca", "id", "vi",
+}
 
 
 def _split_turkish(word: str) -> str:
@@ -451,8 +525,21 @@ def sanitize(text: str, lang: str) -> str:
     if TEXT_FRONTEND_V2:
         t = _strip_wrapping_quotes(t)
     _dash = _DASH_FOLD_V2 if TEXT_FRONTEND_V2 else _DASH_FOLD
-    t = "".join(_QUOTE_FOLD.get(c, _dash.get(c, c)) for c in t
-                if c not in _COMBINING_STRESS)
+    # Strip combining stress marks only for Latin/Cyrillic (never strip Arabic/Devanagari/Thai/Greek marks).
+    strip_stress = spec.script in ("latin", "cyrillic")
+    t = "".join(
+        _QUOTE_FOLD.get(c, c if (c == "·" and spec.code == "ca") else _dash.get(c, c))
+        for c in t
+        if not (strip_stress and c in _COMBINING_STRESS)
+    )
+    if spec.code in ("ar", "fa", "hi", "th"):
+        t = t.translate(_NATIVE_DIGITS)
+        if spec.script == "arabic":
+            t = t.replace("\u0640", "")
+        if spec.code == "hi":
+            t = t.replace("॥", ".").replace("।", ".")
+    if spec.code == "sr":
+        t = "".join(_SR_CYR_TO_LAT.get(c, c) for c in t)
     if spec.script == "cyrillic":
         t = _fold_confusables(t, spec.code)
     t = expand_symbols(t, spec)
@@ -461,7 +548,7 @@ def sanitize(text: str, lang: str) -> str:
         t = t.replace("i", "İ").replace("ı", "I")
     # Collapse whitespace and tidy punctuation spacing introduced by the expansions.
     t = _WS_RE.sub(" ", t)
-    t = re.sub(r"\s+([,.!?;:…])", r"\1", t)
+    t = re.sub(r"\s+([,.!?;:…،؛؟])", r"\1", t)
     t = re.sub(r"([«(])\s+", r"\1", t)
     t = re.sub(r"\s+([»)])", r"\1", t)
     return t.strip()

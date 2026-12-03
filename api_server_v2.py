@@ -27,7 +27,8 @@ except ImportError:
     # single-engine deployments do not ship the router; the code list is fixed
     # (docs/ROUTING.md §4) so validation still works
     SUPPORTED_LANGUAGES = frozenset(
-        "en zh ja ru uk be ba tt de fr es it pt pl tr nl cs sv".split()
+        "en zh ja ru uk be ba tt de fr es it pt pl tr nl cs sv "
+        "hu ro fi da no hr sk sl bg sr lt lv et ca id kk ko el vi fa ar th hi".split()
     )
 
 tts = None
