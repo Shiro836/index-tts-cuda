@@ -87,24 +87,34 @@ def _extract_lang_tags(tokenizer):
 
 
 def _load_accent_vectors(model_dir):
-    """Load optional per-language Perceiver accent vectors ([32, 1280]) from model_dir."""
+    """Load optional per-language Perceiver cond ([32, 1280]) and emo ([1280]) accent vectors."""
     if not model_dir:
-        return {}
+        return {}, {}
     path = os.path.join(model_dir, "accent_vectors.npz")
     if not os.path.isfile(path):
-        return {}
+        return {}, {}
     import numpy as np
-    vecs = {}
+    cond_vecs = {}
+    emo_vecs = {}
     with np.load(path) as data:
         for key in data.files:
             arr = data[key]
-            if arr.shape != (32, 1280):
-                raise ValueError(f"accent_vectors.npz[{key!r}]: expected (32, 1280), got {arr.shape}")
-            vecs[key.strip().lower()] = torch.from_numpy(arr.copy()).to(torch.float16).unsqueeze(0)
-    return vecs
+            lk = key.strip().lower()
+            if lk.startswith("emo_"):
+                if arr.shape != (1280,):
+                    raise ValueError(f"accent_vectors.npz[{key!r}]: expected (1280,), got {arr.shape}")
+                emo_vecs[lk[4:]] = torch.from_numpy(arr.copy()).to(torch.float16).unsqueeze(0)
+            else:
+                if arr.shape != (32, 1280):
+                    raise ValueError(f"accent_vectors.npz[{key!r}]: expected (32, 1280), got {arr.shape}")
+                cond_vecs[lk] = torch.from_numpy(arr.copy()).to(torch.float16).unsqueeze(0)
+    return cond_vecs, emo_vecs
 
 
 MAX_ACCENT_STRENGTH = 6.0
+# Scale factor for explicit emotion vectors ({angry}/{sad}/...) under accent steering:
+# 1 + 0.08 * total_accent_weight -> 1.24x at 2x accent (3.0), 1.48x at 3x/mixed (6.0).
+ACCENT_EXPLICIT_EMO_BOOST = 0.08
 
 
 class GptView:
@@ -127,9 +137,12 @@ class GptView:
                 f">> [{name}] detected {len(self.lang_tag_map)} <|lang:xx|> control tags "
                 f"(ids {min(self.lang_tag_map.values())}..{max(self.lang_tag_map.values())})"
             )
-        self.accent_vectors = _load_accent_vectors(model_dir)
+        self.accent_vectors, self.accent_emo_vectors = _load_accent_vectors(model_dir)
         if self.accent_vectors:
-            logger.info(f">> [{name}] loaded {len(self.accent_vectors)} accent vectors from {model_dir}")
+            logger.info(
+                f">> [{name}] loaded {len(self.accent_vectors)} cond + "
+                f"{len(self.accent_emo_vectors)} emo accent vectors from {model_dir}"
+            )
 
     def lang_tag_id(self, lang):
         """Return the <|lang:xx|> CONTROL token id for `lang`, or None if absent."""
@@ -140,16 +153,10 @@ class GptView:
             key = "sv"
         return self.lang_tag_map.get(key)
 
-    def steer_cond_latent(self, cond_latent, lang, accent_strength=0.0, accent_weights=None):
-        """Return a newly-allocated accent-steered cond_latent (never mutates cached input).
-
-        Supports either a single scalar `accent_strength` applied to `lang` or a dict
-        `accent_weights` ({code: weight}) to mix multiple accents linearly. Total weight
-        sum is capped at MAX_ACCENT_STRENGTH (6.0).
-        """
+    def _effective_accent_weights(self, lang, accent_strength=0.0, accent_weights=None):
+        """Resolve capped {code: weight} dict for this view's available accent vectors."""
         if not self.accent_vectors:
-            return cond_latent
-
+            return {}
         eff = {}
         if accent_weights:
             for k, w in accent_weights.items():
@@ -167,17 +174,52 @@ class GptView:
                 ck = "sv"
             if ck in self.accent_vectors:
                 eff[ck] = float(accent_strength)
+        if not eff:
+            return {}
+        total = sum(eff.values())
+        if total > MAX_ACCENT_STRENGTH:
+            scale = MAX_ACCENT_STRENGTH / total
+            eff = {ck: w * scale for ck, w in eff.items()}
+        return eff
 
+    def steer_cond_latent(self, cond_latent, lang, accent_strength=0.0, accent_weights=None):
+        """Return a newly-allocated accent-steered cond_latent (never mutates cached input)."""
+        eff = self._effective_accent_weights(lang, accent_strength, accent_weights)
         if not eff:
             return cond_latent
-
-        total = sum(eff.values())
-        scale = min(1.0, MAX_ACCENT_STRENGTH / total) if total > MAX_ACCENT_STRENGTH else 1.0
         delta = None
         for ck, w in eff.items():
-            term = self.accent_vectors[ck].float() * (w * scale)
+            term = self.accent_vectors[ck].float() * w
             delta = term if delta is None else (delta + term)
         return cond_latent + delta.to(device=cond_latent.device, dtype=cond_latent.dtype)
+
+    def steer_emovec(self, base_emovec, lang, accent_strength=0.0, accent_weights=None,
+                     emovec_mat=None, emo_weight_sum=None):
+        """Compute per-sentence emovec with accent steering and explicit-emotion boost.
+
+        - Explicit emotion (emovec_mat is not None): boost explicit emotion weights by
+          1 + 0.08 * total_accent_weight (1.24x at 3.0, 1.48x at 6.0) so heavy accents
+          don't dilute {angry}/{sad}/{happy}.
+        - Neutral speech (emovec_mat is None): add linear sum of accent emo_vectors so
+          accented speech gets extra native intonation/prosody.
+        """
+        eff = self._effective_accent_weights(lang, accent_strength, accent_weights)
+        if emovec_mat is not None:
+            total_w = sum(eff.values()) if eff else 0.0
+            boost = 1.0 + ACCENT_EXPLICIT_EMO_BOOST * total_w
+            w_sum = float(emo_weight_sum) * boost
+            return (boost * emovec_mat).to(device=base_emovec.device, dtype=base_emovec.dtype) + (1.0 - w_sum) * base_emovec
+        if not eff or not self.accent_emo_vectors:
+            return base_emovec
+        delta = None
+        for ck, w in eff.items():
+            ev = self.accent_emo_vectors.get(ck)
+            if ev is not None:
+                term = ev.float() * w
+                delta = term if delta is None else (delta + term)
+        if delta is None:
+            return base_emovec
+        return base_emovec + delta.to(device=base_emovec.device, dtype=base_emovec.dtype)
 
     def __repr__(self):
         return f"GptView(name={self.name!r}, model_dir={self.model_dir!r})"
@@ -709,6 +751,7 @@ class IndexTTS2:
                     "vocab_size": view.tokenizer.vocab_size,
                     "lang_tags": len(view.lang_tag_map),
                     "accent_vectors": len(view.accent_vectors),
+                    "accent_emo_vectors": len(view.accent_emo_vectors),
                 }
         else:
             for name, view in self.views.items():
@@ -721,6 +764,7 @@ class IndexTTS2:
                 status[name]["vocab_size"] = view.tokenizer.vocab_size
                 status[name]["lang_tags"] = len(view.lang_tag_map)
                 status[name]["accent_vectors"] = len(view.accent_vectors)
+                status[name]["accent_emo_vectors"] = len(view.accent_emo_vectors)
         if self.qwen_emo is not None:
             engine = self.qwen_emo.model
             try:
@@ -1286,12 +1330,24 @@ class IndexTTS2:
         emo_cond_lengths = torch.tensor([emo_cond_emb.shape[-1]], device=self.gpt_device)
         with torch.no_grad():
             if emo_ref is spk_ref:
-                emovec = spk_ref["emovec"]
+                base_emovec = spk_ref["emovec"]
             else:
-                emovec = spk_ref["emovec"] + emo_alpha * (emo_ref["emovec"] - spk_ref["emovec"])
+                base_emovec = spk_ref["emovec"] + emo_alpha * (emo_ref["emovec"] - spk_ref["emovec"])
 
-            if emo_vector is not None:
-                emovec = emovec_mat.to(self.gpt_device) + (1 - torch.sum(weight_vector.to(self.gpt_device))) * emovec
+            emo_mat_gpt = emovec_mat.to(self.gpt_device) if emo_vector is not None else None
+            emo_w_sum = float(torch.sum(weight_vector).item()) if emo_vector is not None else None
+
+            sent_emovecs = [
+                plan["view"].steer_emovec(
+                    base_emovec,
+                    plan["language"],
+                    accent_strength=accent_strength,
+                    accent_weights=accent_weights,
+                    emovec_mat=emo_mat_gpt,
+                    emo_weight_sum=emo_w_sum,
+                )
+                for plan in sent_plans
+            ]
 
         # launch every sentence's GPT decode at once — sentences are conditioned
         # only on the reference audio, not on each other, and vLLM batches the
@@ -1311,7 +1367,7 @@ class IndexTTS2:
                 emo_cond_emb_gpt,
                 cond_lengths=cond_lengths,
                 emo_cond_lengths=emo_cond_lengths,
-                emo_vec=emovec,
+                emo_vec=plan_emovec,
                 speech_conditioning_latent=plan["view"].steer_cond_latent(
                     spk_ref["cond_latent"],
                     plan["language"],
@@ -1319,7 +1375,7 @@ class IndexTTS2:
                     accent_weights=accent_weights,
                 ),
             ))
-            for plan, text_tokens in zip(sent_plans, sent_text_tokens)
+            for plan, text_tokens, plan_emovec in zip(sent_plans, sent_text_tokens, sent_emovecs)
         ]
 
         sil_samples = int(sampling_rate * interval_silence / 1000.0) if interval_silence > 0 else 0
@@ -1328,7 +1384,7 @@ class IndexTTS2:
         total_audio_samples = 0
         loop = asyncio.get_running_loop()
 
-        async def _finish_sentence(plan, text_tokens, gen_task):
+        async def _finish_sentence(plan, text_tokens, plan_emovec, gen_task):
             m_start_time = time.perf_counter()
             codes, speech_conditioning_latent = await gen_task
             gen_dt = time.perf_counter() - m_start_time
@@ -1346,7 +1402,7 @@ class IndexTTS2:
                 plan["view"].model,
                 codes, text_tokens, speech_conditioning_latent,
                 spk_cond_emb, emo_cond_emb_gpt, cond_lengths, emo_cond_lengths,
-                emovec, prompt_condition, ref_mel, style, verbose,
+                plan_emovec, prompt_condition, ref_mel, style, verbose,
             )
             raw_words = None
             if align_fut is not None:
@@ -1358,8 +1414,8 @@ class IndexTTS2:
 
         # Pipeline sentence tails concurrently while still yielding strictly in sentence order
         sent_tasks = [
-            asyncio.create_task(_finish_sentence(plan, text_tokens, gen_task))
-            for plan, text_tokens, gen_task in zip(sent_plans, sent_text_tokens, gen_tasks)
+            asyncio.create_task(_finish_sentence(plan, text_tokens, plan_emovec, gen_task))
+            for plan, text_tokens, plan_emovec, gen_task in zip(sent_plans, sent_text_tokens, sent_emovecs, gen_tasks)
         ]
 
         try:
