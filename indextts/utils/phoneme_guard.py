@@ -414,7 +414,11 @@ class PhoneticScanner:
         ipa_log_probs: np.ndarray,
         slur_probs: np.ndarray | None = None,
         slur_labels: list[str] | None = None,
-        slur_threshold: float = 0.5,
+        slur_threshold: float = 0.60,
+        core_min_frames: int = 4,
+        core_peak_min: float = 0.88,
+        sec_min_frames: int = 5,
+        sec_peak_min: float = 0.93,
     ) -> list[dict]:
         T = ipa_log_probs.shape[0]
         if T == 0:
@@ -484,6 +488,9 @@ class PhoneticScanner:
         if slur_probs is not None and slur_probs.size > 0:
             labels = [str(x) for x in (slur_labels or [f"slur_{i}" for i in range(slur_probs.shape[1])])]
             for ci, lbl in enumerate(labels):
+                is_core = lbl in ("nword", "fslur")
+                mf = core_min_frames if is_core else sec_min_frames
+                pm = core_peak_min if is_core else sec_peak_min
                 col = slur_probs[:, ci]
                 active = col >= slur_threshold
                 i = 0
@@ -495,7 +502,7 @@ class PhoneticScanner:
                     while j < T and active[j]:
                         j += 1
                     peak = float(col[i:j].max())
-                    if (j - i) >= 3 or ((j - i) >= 2 and peak >= 0.72):
+                    if (j - i) >= mf and peak >= pm:
                         raw_hits.append({
                             "start": round(float(i) * FRAME_SEC, 3),
                             "end": round(float(j) * FRAME_SEC, 3),
@@ -613,7 +620,11 @@ class CodePhonemeGuard:
         self.device = device
         self.symbols = ck["symbols"]
         self.slur_labels = [str(x) for x in ck.get("slur_labels", [])]
-        self.slur_threshold = float(ck.get("slur_threshold", 0.5))
+        self.slur_threshold = float(os.environ.get("PHONEME_GUARD_THR", "0.60"))
+        self.core_min_frames = int(os.environ.get("PHONEME_GUARD_MIN_FRAMES", "4"))
+        self.core_peak_min = float(os.environ.get("PHONEME_GUARD_PEAK", "0.88"))
+        self.sec_min_frames = int(os.environ.get("PHONEME_GUARD_SEC_MIN_FRAMES", "5"))
+        self.sec_peak_min = float(os.environ.get("PHONEME_GUARD_SEC_PEAK", "0.93"))
         pats = SAFETY_NET_PATTERNS if self.model.slur_head is not None else DEFAULT_PATTERNS
         self.scanner = PhoneticScanner(symbols=self.symbols, patterns=pats)
 
@@ -626,4 +637,13 @@ class CodePhonemeGuard:
         ipa_lp, slur_p = self.model.predict(t)
         ipa_np = ipa_lp.cpu().numpy()
         slur_np = slur_p.cpu().numpy() if slur_p is not None else None
-        return self.scanner.scan(ipa_np, slur_np, self.slur_labels, self.slur_threshold)
+        return self.scanner.scan(
+            ipa_np,
+            slur_np,
+            self.slur_labels,
+            slur_threshold=self.slur_threshold,
+            core_min_frames=self.core_min_frames,
+            core_peak_min=self.core_peak_min,
+            sec_min_frames=self.sec_min_frames,
+            sec_peak_min=self.sec_peak_min,
+        )

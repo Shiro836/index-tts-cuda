@@ -104,3 +104,21 @@ def test_mark_censored_words():
     assert words[0].get("censored") is True
     assert words[1].get("censored") is True
     assert not words[2].get("censored")
+
+
+def test_head_rejects_short_false_spikes_and_keeps_sustained_slurs():
+    sc = PhoneticScanner(SYMBOLS, patterns=())
+    ipa = _synth_lp(["a", "b", "a", "b", "a", "b", "a", "b"])
+    T = ipa.shape[0]
+    sp = np.zeros((T, 2), dtype=np.float32)
+    # 3-frame spike on nword -> ignored (< 4 frames)
+    sp[2:5, 0] = 0.95
+    # 4-frame spike on secondary rslur -> ignored (< 5 frames)
+    sp[8:12, 1] = 0.95
+    assert sc.scan(ipa, sp, ["nword", "rslur"]) == []
+
+    # 5-frame sustained nword with peak >= 0.88 -> caught
+    sp[14:19, 0] = [0.70, 0.92, 0.98, 0.90, 0.65]
+    hits = sc.scan(ipa, sp, ["nword", "rslur"])
+    assert len(hits) == 1
+    assert hits[0]["label"] == "nword"
