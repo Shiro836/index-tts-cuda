@@ -1,3 +1,4 @@
+import math
 import os
 import asyncio
 import threading
@@ -143,6 +144,53 @@ async def health_check():
     )
 
 
+def _parse_accent_strength(data):
+    """Optional scalar accent steering strength in [0.0, 6.0] (clamped above 6.0)."""
+    raw = data.get("accent_strength", None)
+    if raw is None:
+        return 0.0
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError("accent_strength must be a number")
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError("accent_strength must be a non-negative finite number")
+    return min(val, 6.0)
+
+
+def _parse_accent_weights(data):
+    """Optional {lang_code: weight} map to steer or mix multiple accents (sum capped at 6.0)."""
+    raw = data.get("accent_weights", None)
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("accent_weights must be an object mapping language codes to numbers")
+    out = {}
+    for k, v in raw.items():
+        if not isinstance(k, str):
+            raise ValueError("accent_weights keys must be language code strings")
+        code = k.strip().lower()
+        if code == "sv-se":
+            code = "sv"
+        if code not in SUPPORTED_LANGUAGES:
+            raise ValueError(
+                f"unsupported accent_weights language {k!r}; expected one of {sorted(SUPPORTED_LANGUAGES)}"
+            )
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"accent_weights[{k!r}] must be a number")
+        val = float(v)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"accent_weights[{k!r}] must be a non-negative finite number")
+        if val > 0.0:
+            out[code] = out.get(code, 0.0) + val
+    if not out:
+        return None
+    total = sum(out.values())
+    if total > 6.0:
+        scale = 6.0 / total
+        out = {k: v * scale for k, v in out.items()}
+    return out
+
+
 def _parse_tts_params(data):
     """Shared request parsing for the synthesis endpoints (mirrors /tts_url)."""
     emo_control_method = data.get("emo_control_method", 0)
@@ -174,6 +222,8 @@ def _parse_tts_params(data):
         use_random=data.get("emo_random", False),
         max_text_tokens_per_sentence=int(data.get("max_text_tokens_per_sentence", 120)),
         language=_parse_language(data),
+        accent_strength=_parse_accent_strength(data),
+        accent_weights=_parse_accent_weights(data),
     )
 
 
@@ -242,6 +292,8 @@ async def tts_api_url(request: Request):
         max_text_tokens_per_sentence = data.get("max_text_tokens_per_sentence", 120)
         return_segments = bool(data.get("return_segments", False))
         language = _parse_language(data)
+        accent_strength = _parse_accent_strength(data)
+        accent_weights = _parse_accent_weights(data)
 
         global tts
         if type(emo_control_method) is not int:
@@ -275,7 +327,9 @@ async def tts_api_url(request: Request):
                         use_emo_text=(emo_control_method==3), emo_text=emo_text,use_random=emo_random,
                         max_text_tokens_per_sentence=int(max_text_tokens_per_sentence),
                         language=language,
-                        return_segments=return_segments)
+                        return_segments=return_segments,
+                        accent_strength=accent_strength,
+                        accent_weights=accent_weights)
         if return_segments:
             sr, wav, segments = result
         else:

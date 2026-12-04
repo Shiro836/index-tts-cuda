@@ -86,6 +86,27 @@ def _extract_lang_tags(tokenizer):
     return tags
 
 
+def _load_accent_vectors(model_dir):
+    """Load optional per-language Perceiver accent vectors ([32, 1280]) from model_dir."""
+    if not model_dir:
+        return {}
+    path = os.path.join(model_dir, "accent_vectors.npz")
+    if not os.path.isfile(path):
+        return {}
+    import numpy as np
+    vecs = {}
+    with np.load(path) as data:
+        for key in data.files:
+            arr = data[key]
+            if arr.shape != (32, 1280):
+                raise ValueError(f"accent_vectors.npz[{key!r}]: expected (32, 1280), got {arr.shape}")
+            vecs[key.strip().lower()] = torch.from_numpy(arr.copy()).to(torch.float16).unsqueeze(0)
+    return vecs
+
+
+MAX_ACCENT_STRENGTH = 6.0
+
+
 class GptView:
     """One routing target: a torch UnifiedVoice (which owns its own vLLM engine and
     sampling params) plus the tokenizer of the model dir it was built from.
@@ -106,6 +127,9 @@ class GptView:
                 f">> [{name}] detected {len(self.lang_tag_map)} <|lang:xx|> control tags "
                 f"(ids {min(self.lang_tag_map.values())}..{max(self.lang_tag_map.values())})"
             )
+        self.accent_vectors = _load_accent_vectors(model_dir)
+        if self.accent_vectors:
+            logger.info(f">> [{name}] loaded {len(self.accent_vectors)} accent vectors from {model_dir}")
 
     def lang_tag_id(self, lang):
         """Return the <|lang:xx|> CONTROL token id for `lang`, or None if absent."""
@@ -115,6 +139,45 @@ class GptView:
         if key == "sv-se":
             key = "sv"
         return self.lang_tag_map.get(key)
+
+    def steer_cond_latent(self, cond_latent, lang, accent_strength=0.0, accent_weights=None):
+        """Return a newly-allocated accent-steered cond_latent (never mutates cached input).
+
+        Supports either a single scalar `accent_strength` applied to `lang` or a dict
+        `accent_weights` ({code: weight}) to mix multiple accents linearly. Total weight
+        sum is capped at MAX_ACCENT_STRENGTH (6.0).
+        """
+        if not self.accent_vectors:
+            return cond_latent
+
+        eff = {}
+        if accent_weights:
+            for k, w in accent_weights.items():
+                w = float(w)
+                if w <= 0.0:
+                    continue
+                ck = str(k).strip().lower().replace("_", "-")
+                if ck == "sv-se":
+                    ck = "sv"
+                if ck in self.accent_vectors:
+                    eff[ck] = eff.get(ck, 0.0) + w
+        elif accent_strength and float(accent_strength) > 0.0 and lang:
+            ck = str(lang).strip().lower().replace("_", "-")
+            if ck == "sv-se":
+                ck = "sv"
+            if ck in self.accent_vectors:
+                eff[ck] = float(accent_strength)
+
+        if not eff:
+            return cond_latent
+
+        total = sum(eff.values())
+        scale = min(1.0, MAX_ACCENT_STRENGTH / total) if total > MAX_ACCENT_STRENGTH else 1.0
+        delta = None
+        for ck, w in eff.items():
+            term = self.accent_vectors[ck].float() * (w * scale)
+            delta = term if delta is None else (delta + term)
+        return cond_latent + delta.to(device=cond_latent.device, dtype=cond_latent.dtype)
 
     def __repr__(self):
         return f"GptView(name={self.name!r}, model_dir={self.model_dir!r})"
@@ -645,6 +708,7 @@ class IndexTTS2:
                     "model_dir": view.model_dir,
                     "vocab_size": view.tokenizer.vocab_size,
                     "lang_tags": len(view.lang_tag_map),
+                    "accent_vectors": len(view.accent_vectors),
                 }
         else:
             for name, view in self.views.items():
@@ -656,6 +720,7 @@ class IndexTTS2:
                 status[name]["model_dir"] = view.model_dir
                 status[name]["vocab_size"] = view.tokenizer.vocab_size
                 status[name]["lang_tags"] = len(view.lang_tag_map)
+                status[name]["accent_vectors"] = len(view.accent_vectors)
         if self.qwen_emo is not None:
             engine = self.qwen_emo.model
             try:
@@ -1109,7 +1174,7 @@ class IndexTTS2:
               emo_vector=None,
               use_emo_text=False, emo_text=None, use_random=False, interval_silence=200,
               verbose=False, max_text_tokens_per_sentence=120, language=None,
-              max_total_chars=None, **generation_kwargs):
+              max_total_chars=None, accent_strength=0.0, accent_weights=None, **generation_kwargs):
         """Async generator yielding one finished sentence chunk at a time:
 
             (segment, sampling_rate, chunk)
@@ -1186,6 +1251,19 @@ class IndexTTS2:
         emo_cond_emb = emo_ref["spk_cond_emb"]
         emo_cond_emb_gpt = emo_ref["spk_cond_emb_gpt"]
 
+        # If caller supplied accent_weights without forcing language, route to the strongest
+        # weighted adapter language so steering runs on the LoRA adapter view (never base).
+        if language is None and accent_weights:
+            adapter_view = self.views.get("adapter")
+            if adapter_view is not None and adapter_view.accent_vectors:
+                best = max(
+                    ((k, float(w)) for k, w in accent_weights.items() if float(w) > 0 and k in adapter_view.accent_vectors),
+                    key=lambda kv: kv[1],
+                    default=None,
+                )
+                if best is not None:
+                    language = best[0]
+
         sent_plans = self._plan_sentences(text, language, max_text_tokens_per_sentence)
         if not sent_plans:
             raise ValueError("no speakable content")
@@ -1234,7 +1312,12 @@ class IndexTTS2:
                 cond_lengths=cond_lengths,
                 emo_cond_lengths=emo_cond_lengths,
                 emo_vec=emovec,
-                speech_conditioning_latent=spk_ref["cond_latent"],
+                speech_conditioning_latent=plan["view"].steer_cond_latent(
+                    spk_ref["cond_latent"],
+                    plan["language"],
+                    accent_strength=accent_strength,
+                    accent_weights=accent_weights,
+                ),
             ))
             for plan, text_tokens in zip(sent_plans, sent_text_tokens)
         ]
@@ -1366,7 +1449,8 @@ class IndexTTS2:
               emo_vector=None,
               use_emo_text=False, emo_text=None, use_random=False, interval_silence=200,
               verbose=False, max_text_tokens_per_sentence=120, language=None,
-              max_total_chars=None, return_segments=False, **generation_kwargs):
+              max_total_chars=None, return_segments=False,
+              accent_strength=0.0, accent_weights=None, **generation_kwargs):
         wavs = []
         segments = []
         sampling_rate = 22050
@@ -1379,6 +1463,7 @@ class IndexTTS2:
             interval_silence=interval_silence,
             verbose=verbose, max_text_tokens_per_sentence=max_text_tokens_per_sentence,
             language=language, max_total_chars=max_total_chars,
+            accent_strength=accent_strength, accent_weights=accent_weights,
             **generation_kwargs,
         ):
             segments.append(segment)
