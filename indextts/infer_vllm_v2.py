@@ -340,6 +340,7 @@ class IndexTTS2:
         base_kv_cache_memory_bytes=None, adapter_kv_cache_memory_bytes=None,
         single_engine_lora=False, lora_peft_dir=None,
         code_aligner_path=None, code_aligner_threads=8,
+        phoneme_guard_path=None, phoneme_guard_device=None,
     ):
         """
         Args:
@@ -727,6 +728,14 @@ class IndexTTS2:
             self.code_aligner = CodeAligner(code_aligner_path, "cpu")
             self._align_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="align")
             logger.info(f">> code aligner loaded from: {code_aligner_path} (CPU, {torch.get_num_threads()} threads)")
+
+        self.phoneme_guard = None
+        if phoneme_guard_path:
+            from indextts.utils.phoneme_guard import CodePhonemeGuard
+            guard_dev = phoneme_guard_device or (self.device if torch.cuda.is_available() else "cpu")
+            self.phoneme_guard = CodePhonemeGuard(phoneme_guard_path, guard_dev)
+            self._guard_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="guard")
+            logger.info(f">> phoneme guard loaded from: {phoneme_guard_path} ({guard_dev})")
         self._ref_inflight = {}
 
     def view_for_lang(self, lang):
@@ -774,6 +783,7 @@ class IndexTTS2:
         return {
             "mode": "dual" if self.dual_mode else "single",
             "gpt_engine": self.gpt_engine_mode,
+            "phoneme_guard": self.phoneme_guard is not None,
             "engines": status,
         }
 
@@ -1390,11 +1400,16 @@ class IndexTTS2:
             gen_dt = time.perf_counter() - m_start_time
 
             align_fut = None
+            guard_fut = None
             codes_np = None
-            if self.code_aligner is not None:
+            if self.code_aligner is not None or self.phoneme_guard is not None:
                 codes_np = self._trim_codes(codes)
+            if self.code_aligner is not None:
                 align_fut = loop.run_in_executor(
                     self._align_executor, self.code_aligner.align, codes_np, plan["text"])
+            if self.phoneme_guard is not None:
+                guard_fut = loop.run_in_executor(
+                    self._guard_executor, self.phoneme_guard.check, codes_np)
 
             wav, fwd_dt, mel_dt, voc_dt = await loop.run_in_executor(
                 self._mel_executor,
@@ -1410,7 +1425,17 @@ class IndexTTS2:
                     raw_words = await align_fut
                 except Exception as ex:  # never fail synthesis over timings
                     logger.warning(f">> code aligner failed on {plan['text']!r}: {ex}")
-            return wav, raw_words, codes_np, gen_dt, fwd_dt, mel_dt, voc_dt
+            censored_spans = []
+            if guard_fut is not None:
+                censored_spans = await guard_fut
+                if censored_spans:
+                    from indextts.utils.phoneme_guard import bleep_tensor
+                    wav = bleep_tensor(wav, sampling_rate, censored_spans)
+                    logger.info(
+                        f">> phoneme guard censored {len(censored_spans)} span(s) in "
+                        f"[{plan['language']}] {plan['text']!r}: {censored_spans}"
+                    )
+            return wav, raw_words, codes_np, censored_spans, gen_dt, fwd_dt, mel_dt, voc_dt
 
         # Pipeline sentence tails concurrently while still yielding strictly in sentence order
         sent_tasks = [
@@ -1420,7 +1445,7 @@ class IndexTTS2:
 
         try:
             for sent_idx, (plan, sent_task) in enumerate(zip(sent_plans, sent_tasks)):
-                wav, raw_words, codes_np, gen_dt, fwd_dt, mel_dt, voc_dt = await sent_task
+                wav, raw_words, codes_np, censored_spans, gen_dt, fwd_dt, mel_dt, voc_dt = await sent_task
                 gpt_gen_time += gen_dt
                 gpt_forward_time += fwd_dt
                 s2mel_time += mel_dt
@@ -1434,14 +1459,30 @@ class IndexTTS2:
                     "start": round(offset_sec, 3),
                     "end": round((cursor + n) / sampling_rate, 3),
                 }
+                shifted_spans = [
+                    {
+                        **sp,
+                        "start": round(offset_sec + sp["start"], 3),
+                        "end": round(offset_sec + sp["end"], 3),
+                    }
+                    for sp in censored_spans
+                ]
+                if shifted_spans:
+                    segment["censored_spans"] = shifted_spans
                 if raw_words is not None:
-                    segment["words"] = [
+                    words_out = [
                         {"word": w["word"], "start": round(offset_sec + w["start"], 3),
                          "end": round(offset_sec + w["end"], 3), "aligned": w["aligned"]}
                         for w in raw_words
                     ]
+                    if shifted_spans:
+                        from indextts.utils.phoneme_guard import mark_censored_words
+                        mark_censored_words(words_out, shifted_spans)
+                    segment["words"] = words_out
                     # private: lets infer() re-align the whole text when the sentence split
                     # broke a whitespace word; stripped before any response is built
+                    segment["_codes"] = codes_np
+                elif codes_np is not None:
                     segment["_codes"] = codes_np
                 is_last = sent_idx == len(sent_tasks) - 1
                 chunk = wav if (is_last or sil_samples == 0) else torch.cat([wav, sil_tensor], dim=1)
@@ -1496,8 +1537,13 @@ class IndexTTS2:
         for seg in segments:
             seg.pop("words", None)
         # hang every word on the first segment; the API flattens segments anyway
-        segments[0]["words"] = [{"word": w["word"], "start": to_t(w["start"]), "end": to_t(w["end"]),
-                                 "aligned": w["aligned"]} for w in words]
+        words_out = [{"word": w["word"], "start": to_t(w["start"]), "end": to_t(w["end"]),
+                      "aligned": w["aligned"]} for w in words]
+        all_censored = [sp for seg in segments for sp in seg.get("censored_spans", [])]
+        if all_censored:
+            from indextts.utils.phoneme_guard import mark_censored_words
+            mark_censored_words(words_out, all_censored)
+        segments[0]["words"] = words_out
         segments[0]["words_cover_whole_text"] = True
 
     async def infer(self, spk_audio_prompt, text, output_path,

@@ -52,6 +52,11 @@ export TEXT_FRONTEND_V2="${TEXT_FRONTEND_V2:-1}"
 # --mel_workers: overrides the measured handoff config (2). Prod has run 4 since
 #   the streaming switch; drop back to 2 if the card gets tight.
 MEL_WORKERS="${MEL_WORKERS:-4}"
+PHONEME_GUARD="${PHONEME_GUARD:-$MODELS/phoneme_guard/best.pt}"
+GUARD_ARGS=()
+if [[ "$PHONEME_GUARD" != "0" && -f "$PHONEME_GUARD" ]]; then
+    GUARD_ARGS=(--phoneme_guard "$PHONEME_GUARD" --phoneme_guard_device "${PHONEME_GUARD_DEVICE:-cuda:0}")
+fi
 
 LD_PRELOAD=$REPO/fake_dns.so \
     /home/forsen/miniconda3/envs/index-tts-vllm-fast/bin/python api_server_v2.py \
@@ -69,4 +74,5 @@ LD_PRELOAD=$REPO/fake_dns.so \
     --ref_cache_size 32 \
     --mel_workers "$MEL_WORKERS" \
     --code_aligner "$MODELS/code_aligner/run8.pt" \
-    --code_aligner_threads 8
+    --code_aligner_threads 8 \
+    "${GUARD_ARGS[@]}"

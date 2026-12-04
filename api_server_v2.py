@@ -97,6 +97,8 @@ async def lifespan(app: FastAPI):
         lora_peft_dir=args.lora_peft_dir,
         code_aligner_path=args.code_aligner,
         code_aligner_threads=args.code_aligner_threads,
+        phoneme_guard_path=args.phoneme_guard,
+        phoneme_guard_device=args.phoneme_guard_device,
     )
     try:
         yield
@@ -409,6 +411,10 @@ if __name__ == "__main__":
                              "every segment carries word timings in segment['words'] (StyleTTS2 shape)")
     parser.add_argument("--code_aligner_threads", type=int, default=8,
                         help="torch intra-op threads for the code aligner (process-wide); 8 is the knee on serv2")
+    parser.add_argument("--phoneme_guard", type=str, default=None,
+                        help="checkpoint of the code-domain phonetic slur guard (indextts/utils/phoneme_guard.py)")
+    parser.add_argument("--phoneme_guard_device", type=str, default=None,
+                        help="device for phoneme_guard (default: main device, e.g. cuda:0 or cpu)")
     parser.add_argument("--mel_workers", type=int, default=1,
                         help="Threads for the synchronous GPU tail (GPT forward/s2mel/BigVGAN); 1 already keeps the event loop responsive, >1 overlaps concurrent requests at the cost of activation VRAM per worker")
     args = parser.parse_args()
