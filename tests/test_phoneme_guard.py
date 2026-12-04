@@ -81,9 +81,9 @@ def test_bleep_waveform_handles_pcm_float_and_int16():
     out_t = bleep_tensor(torch.from_numpy(wav_f32_pcm), sr, [{"start": 0.3, "end": 0.6}])
     assert out_t.dtype == torch.float32
     assert out_t.shape == (1, sr)
-    # Center of bleep should have strong energy (~3000+ in PCM scale) and differ from original 200Hz
+    # Center of bleep should be gentle (audible yet much quieter than speech) and differ from original 200Hz
     mid = out_t[0, int(0.4 * sr):int(0.5 * sr)].numpy()
-    assert np.max(np.abs(mid)) > 2000.0
+    assert 600.0 < np.max(np.abs(mid)) < 3000.0
     assert not np.allclose(mid, wav_f32_pcm[0, int(0.4 * sr):int(0.5 * sr)])
     # Untouched region stays bit-exact
     assert np.allclose(out_t[0, :int(0.2 * sr)].numpy(), wav_f32_pcm[0, :int(0.2 * sr)])
@@ -91,7 +91,7 @@ def test_bleep_waveform_handles_pcm_float_and_int16():
     wav_i16 = wav_f32_pcm.astype(np.int16)
     out_i16 = bleep_waveform(wav_i16, sr, [{"start": 0.3, "end": 0.6}])
     assert out_i16.dtype == np.int16
-    assert np.max(np.abs(out_i16[0, int(0.4 * sr):int(0.5 * sr)])) > 2000
+    assert 600 < np.max(np.abs(out_i16[0, int(0.4 * sr):int(0.5 * sr)])) < 3000
 
 
 def test_mark_censored_words():

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 import numpy as np
 import torch
 import torch.nn as nn
@@ -512,13 +513,19 @@ def bleep_waveform(
     sr: int,
     spans: list[dict],
     pad_sec: float = 0.06,
-    freq_hz: float = 1000.0,
-    fade_sec: float = 0.008,
+    freq_hz: float | None = None,
+    fade_sec: float = 0.020,
+    gain: float | None = None,
     pcm_scale: float | None = None,
 ) -> np.ndarray:
-    """Replace [start, end] spans in wav (1D or [C, N] float/int16) with a smooth 1 kHz bleep."""
+    """Replace [start, end] spans in wav (1D or [C, N] float/int16) with a gentle, low-volume bleep."""
     if not spans:
         return wav
+    if freq_hz is None:
+        freq_hz = float(os.environ.get("PHONEME_GUARD_BLEEP_HZ", "520.0"))
+    if gain is None:
+        gain = float(os.environ.get("PHONEME_GUARD_BLEEP_GAIN", "0.35"))
+
     out = wav.copy()
     is_int16 = out.dtype == np.int16
     if pcm_scale is not None:
@@ -531,7 +538,7 @@ def bleep_waveform(
 
     n_samples = out_f.shape[-1]
     rms = float(np.sqrt(np.mean(out_f ** 2) + 1e-8))
-    amp = float(np.clip(rms * 1.15, 0.08, 0.28))
+    amp = 0.0 if gain <= 0.0 else float(np.clip(rms * gain, 0.025, 0.08))
 
     intervals = []
     for sp in spans:
