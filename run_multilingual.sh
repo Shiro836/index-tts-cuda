@@ -11,6 +11,7 @@ export NVCC_PREPEND_FLAGS='-ccbin /usr/bin/g++-15'
 # but on Arch CUDA lives in /opt/cuda.
 export CUDA_HOME=/opt/cuda
 export PATH=/opt/cuda/bin:$PATH
+export LD_LIBRARY_PATH="${CUDA_HOME}/lib64:${LD_LIBRARY_PATH:-}"
 
 # reduce caching-allocator fragmentation in the multi-model main process
 export PYTORCH_ALLOC_CONF=expandable_segments:True
@@ -18,6 +19,22 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODELS=/home/forsen/tts_models
+
+# Full-CUDA 3-stage engine (GPT + s2mel + BigVGAN-v2 in pure C++/CUDA + CPU offload,
+# zero PyTorch CUDA init -> ~3.4 GiB VRAM vs ~14 GiB).
+# Variants preserved via env:
+#   GPT_QUANT=int8 (default, cos=0.9995, 1.4x decode, ~3.4 GiB) | fp16 (exact, ~4.2 GiB) | fp8
+#   S2MEL_MODE=cfg (default, 18-step CFG, preserves laughs/moaning) | warm4nfe (4-step, requires S2MEL_WARM_CKPT)
+# Instant rollback to legacy GPT-only CUDA + PyTorch s2mel/BigVGAN: FULL_CUDA=0.
+export FULL_CUDA="${FULL_CUDA:-1}"
+export GPT_QUANT="${GPT_QUANT:-int8}"
+export S2MEL_MODE="${S2MEL_MODE:-cfg}"
+if [[ "$FULL_CUDA" == "1" ]]; then
+    export S2MEL_ENGINE="${S2MEL_ENGINE:-cuda}"
+    export VOCODER_ENGINE="${VOCODER_ENGINE:-cuda}"
+    export CPU_OFFLOAD="${CPU_OFFLOAD:-1}"
+    export PHONEME_GUARD_DEVICE="${PHONEME_GUARD_DEVICE:-cpu}"
+fi
 
 # 2026-11-04 speedups (research/speedup_2026-11-03): compiled DiT, fused
 # BigVGAN kernel; 18-step s2mel with custom TF32-FA2 + hoisted invariants.
@@ -71,7 +88,7 @@ LD_PRELOAD=$REPO/fake_dns.so \
     --base_kv_cache_memory_bytes 1000000000 \
     --adapter_kv_cache_memory_bytes 2500000000 \
     --qwen_emo_mode disabled \
-    --ref_cache_size 32 \
+    --ref_cache_size "${REF_CACHE_SIZE:-128}" \
     --mel_workers "$MEL_WORKERS" \
     --code_aligner "$MODELS/code_aligner/run8.pt" \
     --code_aligner_threads 8 \

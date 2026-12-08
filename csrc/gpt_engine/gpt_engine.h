@@ -19,7 +19,12 @@ typedef struct GptEngine GptEngine;
 #define GPT_MAX_POS     1818
 #define GPT_STOP_TOKEN  8193
 
+// Create engine with explicit weight precision mode:
+//   use_fp8 = 0: FP16 exact weights (default, same as gpt_engine_create)
+//   use_fp8 = 1: row-wise FP8 E4M3 weights (1 byte/weight, hardware sm_89/sm_120 cvt)
+//   use_fp8 = 2: row-wise symmetric INT8 weights (1 byte/weight, higher 7-bit precision)
 GptEngine* gpt_engine_create(int max_batch, int max_seq_len, int num_models);
+GptEngine* gpt_engine_create_ex(int max_batch, int max_seq_len, int num_models, int use_fp8);
 void gpt_engine_destroy(GptEngine* eng);
 size_t gpt_engine_vram_bytes(GptEngine* eng);
 
@@ -71,6 +76,43 @@ int gpt_engine_set_model_layer(
     int is_device
 );
 
+// Load per-model (0=base, 1=adapter) row-wise FP8 E4M3 linear weights + FP32 scales
+// (only valid when engine was created with use_fp8 != 0):
+//   c_attn_q:    [3840, 1280] uint8,  c_attn_s:    [3840] float
+//   attn_proj_q: [1280, 1280] uint8,  attn_proj_s: [1280] float
+//   c_fc_q:      [5120, 1280] uint8,  c_fc_s:      [5120] float
+//   mlp_proj_q:  [1280, 5120] uint8,  mlp_proj_s:  [1280] float
+int gpt_engine_set_model_layer_fp8(
+    GptEngine* eng,
+    int model_id,
+    int layer,
+    const uint8_t* c_attn_q,
+    const float* c_attn_s,
+    const uint8_t* attn_proj_q,
+    const float* attn_proj_s,
+    const uint8_t* c_fc_q,
+    const float* c_fc_s,
+    const uint8_t* mlp_proj_q,
+    const float* mlp_proj_s,
+    int is_device
+);
+
+// Load per-model row-wise symmetric INT8 weights + FP32 scales (use_fp8 == 2).
+int gpt_engine_set_model_layer_int8(
+    GptEngine* eng,
+    int model_id,
+    int layer,
+    const int8_t* c_attn_q,
+    const float* c_attn_s,
+    const int8_t* attn_proj_q,
+    const float* attn_proj_s,
+    const int8_t* c_fc_q,
+    const float* c_fc_s,
+    const int8_t* mlp_proj_q,
+    const float* mlp_proj_s,
+    int is_device
+);
+
 // Run full causal GPT-2 + ln_f + final_norm on GPU inputs_embeds [seq_len, 1280] FP16,
 // writing [seq_len, 1280] FP32 to out_hidden_fp32 (GPU pointer).
 // Used to replace UnifiedVoice.forward() (s2mel latent pass).
@@ -105,6 +147,46 @@ int gpt_engine_generate_batch(
     int model_id,
     int batch_size,
     const void* const* prompt_embeds_gpu_ptrs,
+    const int* prompt_lens,
+    int max_new_tokens,
+    float temperature,
+    float top_p,
+    int top_k,
+    float repetition_penalty,
+    int stop_token_id,
+    int penalize_placeholder_zero,
+    const uint64_t* seeds,
+    int* out_tokens_host,
+    int* out_lens_host,
+    void* cuda_stream
+);
+
+// Zero-PyTorch-CUDA Host-Pointer C API:
+// Accepts CPU/host pointers, stages H2D/D2H into internal engine device buffers,
+// executes on cuda_stream (or internal stream when NULL), and synchronizes before return.
+int gpt_engine_forward_host(
+    GptEngine* eng,
+    int model_id,
+    const void* inputs_embeds_fp16_host,
+    int seq_len,
+    void* out_hidden_fp32_host,
+    void* cuda_stream
+);
+
+int gpt_engine_prefill_logits_host(
+    GptEngine* eng,
+    int model_id,
+    const void* inputs_embeds_fp16_host,
+    int seq_len,
+    void* out_logits_fp32_host,
+    void* cuda_stream
+);
+
+int gpt_engine_generate_batch_host(
+    GptEngine* eng,
+    int model_id,
+    int batch_size,
+    const void* const* prompt_embeds_fp16_host_ptrs,
     const int* prompt_lens,
     int max_new_tokens,
     float temperature,

@@ -20,5 +20,9 @@ ship_artifacts/
 bench_out/
 csrc/gpt_engine/*.so
 csrc/gpt_engine/*.o
+csrc/s2mel_engine/*.so
+csrc/s2mel_engine/*.o
+csrc/bigvgan_engine/*.so
+csrc/bigvgan_engine/*.o
 indextts/s2mel/modules/bigvgan/alias_free_activation/cuda/build/
 *.pyc

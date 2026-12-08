@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <mutex>
 #include <vector>
 #include <unordered_map>
 
@@ -40,10 +41,21 @@ struct SharedLayerWeights {
 };
 
 struct ModelLayerWeights {
+    // FP16 mode weights (use_fp8 == 0)
     half* c_attn_w = nullptr;    // [3840, 1280]
     half* attn_proj_w = nullptr; // [1280, 1280]
     half* c_fc_w = nullptr;      // [5120, 1280]
     half* mlp_proj_w = nullptr;  // [1280, 5120]
+
+    // FP8 E4M3 mode weights + per-row FP32 scales (use_fp8 != 0)
+    uint8_t* c_attn_q = nullptr;    // [3840, 1280]
+    float*   c_attn_s = nullptr;    // [3840]
+    uint8_t* attn_proj_q = nullptr; // [1280, 1280]
+    float*   attn_proj_s = nullptr; // [1280]
+    uint8_t* c_fc_q = nullptr;      // [5120, 1280]
+    float*   c_fc_s = nullptr;      // [5120]
+    uint8_t* mlp_proj_q = nullptr;  // [1280, 5120]
+    float*   mlp_proj_s = nullptr;  // [1280]
 };
 
 struct DecodeGraphKey {
@@ -79,11 +91,26 @@ struct GptEngine {
     int max_batch = 6;
     int max_seq_len = 2048;
     int num_models = 2;
+    int use_fp8 = 0;
     size_t vram_bytes = 0;
 
     cublasHandle_t cublas = nullptr;
     cublasHandle_t fwd_cublas = nullptr;
     cudaStream_t own_stream = nullptr;
+    cudaStream_t fwd_stream = nullptr;
+
+    // Reused FP16 dequantization scratch for FP8 prefill / gpt_forward (13.1 MB once!)
+    half* dequant_w = nullptr;
+    std::mutex dequant_mu;
+    cudaEvent_t dequant_done_evt = nullptr;
+    bool dequant_evt_recorded = false;
+
+    // Lazy host-pointer staging buffers (zero overhead when unused)
+    int p_host_cap = 0;
+    half* p_host_in_gpu = nullptr;   // [p_host_cap, 1280]
+    int f_host_cap = 0;
+    half* f_host_in_gpu = nullptr;   // [f_host_cap, 1280]
+    float* f_host_out_gpu = nullptr; // [f_host_cap, 1280]
 
     // Shared top weights
     half* audio_emb = nullptr;    // [8194, 1280]
@@ -220,6 +247,34 @@ static int ensure_fwd_workspace(GptEngine* eng, int seq_len) {
                             eng->f_x, eng->f_h, eng->f_qkv, eng->f_q, eng->f_k, eng->f_v, eng->f_attn, eng->f_ff);
 }
 
+static int ensure_p_host_staging(GptEngine* eng, int total_rows) {
+    if (total_rows <= eng->p_host_cap) return 0;
+    int cap = total_rows < 512 ? 512 : ((total_rows + 255) / 256) * 256;
+    if (eng->p_host_cap > 0) {
+        eng->free_gpu((void*&)eng->p_host_in_gpu, (size_t)eng->p_host_cap * D_MODEL * sizeof(half));
+        eng->p_host_cap = 0;
+    }
+    eng->p_host_in_gpu = (half*)eng->alloc_gpu((size_t)cap * D_MODEL * sizeof(half));
+    if (!eng->p_host_in_gpu) return -1;
+    eng->p_host_cap = cap;
+    return 0;
+}
+
+static int ensure_f_host_staging(GptEngine* eng, int seq_len) {
+    if (seq_len <= eng->f_host_cap) return 0;
+    int cap = seq_len < 512 ? 512 : ((seq_len + 255) / 256) * 256;
+    if (eng->f_host_cap > 0) {
+        eng->free_gpu((void*&)eng->f_host_in_gpu,  (size_t)eng->f_host_cap * D_MODEL * sizeof(half));
+        eng->free_gpu((void*&)eng->f_host_out_gpu, (size_t)eng->f_host_cap * D_MODEL * sizeof(float));
+        eng->f_host_cap = 0;
+    }
+    eng->f_host_in_gpu  = (half*)eng->alloc_gpu((size_t)cap * D_MODEL * sizeof(half));
+    eng->f_host_out_gpu = (float*)eng->alloc_gpu((size_t)cap * D_MODEL * sizeof(float));
+    if (!eng->f_host_in_gpu || !eng->f_host_out_gpu) return -1;
+    eng->f_host_cap = cap;
+    return 0;
+}
+
 static int copy_tensor(void* dst, const void* src, size_t bytes, int is_device) {
     cudaMemcpyKind kind = is_device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
     CUDA_CHECK(cudaMemcpy(dst, src, bytes, kind));
@@ -250,6 +305,38 @@ static int cublas_gemm_nt(
         CUBLAS_COMPUTE_32F,
         CUBLAS_GEMM_DEFAULT_TENSOR_OP
     ));
+    return 0;
+}
+
+// Helper: 8-bit (FP8 E4M3 or INT8) dequant -> reused FP16 scratch -> cuBLAS FP16->FP32 GEMM.
+// Thread- and multi-stream-safe via eng->dequant_mu + eng->dequant_done_evt.
+static int cublas_gemm_nt_fp8(
+    GptEngine* eng,
+    cublasHandle_t handle,
+    const half* A,       // [M, K] row-major
+    const uint8_t* W_q,  // [N, K] row-major FP8 E4M3 (use_fp8==1) or INT8 (use_fp8==2)
+    const float* W_s,    // [N] per-row FP32 scale
+    void* C,             // [M, N] row-major
+    cudaDataType_t c_type,
+    int M, int N, int K,
+    cudaStream_t stream
+) {
+    std::lock_guard<std::mutex> lk(eng->dequant_mu);
+    if (eng->dequant_evt_recorded) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, eng->dequant_done_evt, 0));
+    }
+    size_t total_vec8 = (size_t)N * (K >> 3);
+    if (eng->use_fp8 == 2) {
+        dequant_w8_to_fp16_kernel<true><<<(int)((total_vec8 + 255) / 256), 256, 0, stream>>>(
+            W_q, W_s, eng->dequant_w, N, K);
+    } else {
+        dequant_w8_to_fp16_kernel<false><<<(int)((total_vec8 + 255) / 256), 256, 0, stream>>>(
+            W_q, W_s, eng->dequant_w, N, K);
+    }
+    if (cublas_gemm_nt(handle, A, eng->dequant_w, C, c_type, M, N, K) != 0)
+        return -1;
+    CUDA_CHECK(cudaEventRecord(eng->dequant_done_evt, stream));
+    eng->dequant_evt_recorded = true;
     return 0;
 }
 
@@ -292,8 +379,13 @@ static int run_prefill_internal(
         layernorm_1280_kernel<false><<<seq_len, 160, 0, stream>>>(
             wx, sl.ln1_w, sl.ln1_b, wh, seq_len, 1e-5f);
 
-        if (cublas_gemm_nt(blas, wh, ml.c_attn_w, wqkv, CUDA_R_16F, seq_len, 3 * D_MODEL, D_MODEL) != 0)
-            return -1;
+        if (eng->use_fp8) {
+            if (cublas_gemm_nt_fp8(eng, blas, wh, ml.c_attn_q, ml.c_attn_s, wqkv, CUDA_R_16F, seq_len, 3 * D_MODEL, D_MODEL, stream) != 0)
+                return -1;
+        } else {
+            if (cublas_gemm_nt(blas, wh, ml.c_attn_w, wqkv, CUDA_R_16F, seq_len, 3 * D_MODEL, D_MODEL) != 0)
+                return -1;
+        }
 
         half* k_dst = wk;
         half* v_dst = wv;
@@ -312,21 +404,36 @@ static int run_prefill_internal(
         causal_flash_prefill_kernel<<<attn_grid, 128, 0, stream>>>(
             wq, k_dst, v_dst, wattn, seq_len, kv_stride);
 
-        if (cublas_gemm_nt(blas, wattn, ml.attn_proj_w, wh, CUDA_R_16F, seq_len, D_MODEL, D_MODEL) != 0)
-            return -1;
+        if (eng->use_fp8) {
+            if (cublas_gemm_nt_fp8(eng, blas, wattn, ml.attn_proj_q, ml.attn_proj_s, wh, CUDA_R_16F, seq_len, D_MODEL, D_MODEL, stream) != 0)
+                return -1;
+        } else {
+            if (cublas_gemm_nt(blas, wattn, ml.attn_proj_w, wh, CUDA_R_16F, seq_len, D_MODEL, D_MODEL) != 0)
+                return -1;
+        }
         int n_d = seq_len * D_MODEL;
         add_bias_resid_kernel<<<(n_d + 255) / 256, 256, 0, stream>>>(wx, wh, sl.attn_proj_b, seq_len);
 
         layernorm_1280_kernel<false><<<seq_len, 160, 0, stream>>>(
             wx, sl.ln2_w, sl.ln2_b, wh, seq_len, 1e-5f);
 
-        if (cublas_gemm_nt(blas, wh, ml.c_fc_w, wff, CUDA_R_16F, seq_len, D_FF, D_MODEL) != 0)
-            return -1;
+        if (eng->use_fp8) {
+            if (cublas_gemm_nt_fp8(eng, blas, wh, ml.c_fc_q, ml.c_fc_s, wff, CUDA_R_16F, seq_len, D_FF, D_MODEL, stream) != 0)
+                return -1;
+        } else {
+            if (cublas_gemm_nt(blas, wh, ml.c_fc_w, wff, CUDA_R_16F, seq_len, D_FF, D_MODEL) != 0)
+                return -1;
+        }
         int n_ff = seq_len * D_FF;
         add_bias_gelu_kernel<<<(n_ff + 255) / 256, 256, 0, stream>>>(wff, sl.c_fc_b, seq_len);
 
-        if (cublas_gemm_nt(blas, wff, ml.mlp_proj_w, wh, CUDA_R_16F, seq_len, D_MODEL, D_FF) != 0)
-            return -1;
+        if (eng->use_fp8) {
+            if (cublas_gemm_nt_fp8(eng, blas, wff, ml.mlp_proj_q, ml.mlp_proj_s, wh, CUDA_R_16F, seq_len, D_MODEL, D_FF, stream) != 0)
+                return -1;
+        } else {
+            if (cublas_gemm_nt(blas, wff, ml.mlp_proj_w, wh, CUDA_R_16F, seq_len, D_MODEL, D_FF) != 0)
+                return -1;
+        }
         add_bias_resid_kernel<<<(n_d + 255) / 256, 256, 0, stream>>>(wx, wh, sl.mlp_proj_b, seq_len);
     }
 
@@ -367,9 +474,19 @@ static void launch_decode_step_t(
             eng->d_x, sl.ln1_w, sl.ln1_b, eng->d_h);
 
         // 2. c_attn + KV cache write (WPB=4 -> 960 blocks x 128T)
-        gemv_k1280_v7_kernel<B, 4, 4><<<(3 * D_MODEL + 3) / 4, 128, 0, stream>>>(
-            ml.c_attn_w, sl.c_attn_b, eng->d_h, eng->d_q, 3 * D_MODEL,
-            eng->k_cache, eng->v_cache, eng->d_kv_pos, l, eng->max_seq_len);
+        if (eng->use_fp8 == 2) {
+            gemv_k1280_w8_kernel<B, 4, 4, true><<<(3 * D_MODEL + 3) / 4, 128, 0, stream>>>(
+                ml.c_attn_q, ml.c_attn_s, sl.c_attn_b, eng->d_h, eng->d_q, 3 * D_MODEL,
+                eng->k_cache, eng->v_cache, eng->d_kv_pos, l, eng->max_seq_len);
+        } else if (eng->use_fp8 == 1) {
+            gemv_k1280_w8_kernel<B, 4, 4, false><<<(3 * D_MODEL + 3) / 4, 128, 0, stream>>>(
+                ml.c_attn_q, ml.c_attn_s, sl.c_attn_b, eng->d_h, eng->d_q, 3 * D_MODEL,
+                eng->k_cache, eng->v_cache, eng->d_kv_pos, l, eng->max_seq_len);
+        } else {
+            gemv_k1280_v7_kernel<B, 4, 4><<<(3 * D_MODEL + 3) / 4, 128, 0, stream>>>(
+                ml.c_attn_w, sl.c_attn_b, eng->d_h, eng->d_q, 3 * D_MODEL,
+                eng->k_cache, eng->v_cache, eng->d_kv_pos, l, eng->max_seq_len);
+        }
 
         // 3. Split-K=16 2-warp (64T) Flash-Decode Attention + reduce
         dim3 split_grid(N_HEADS, DECODE_SPLITS, B);
@@ -381,21 +498,47 @@ static void launch_decode_step_t(
             eng->d_part_out, eng->d_part_m, eng->d_part_l, eng->d_attn_out);
 
         // 4. Zero-smem WPB=2 attn.c_proj (640 blocks x 64T) + residual
-        gemv_attn_proj_v7_kernel<B><<<D_MODEL / 2, 64, 0, stream>>>(
-            ml.attn_proj_w, sl.attn_proj_b, eng->d_attn_out, eng->d_x);
+        if (eng->use_fp8 == 2) {
+            gemv_attn_proj_w8_kernel<B, true><<<D_MODEL / 2, 64, 0, stream>>>(
+                ml.attn_proj_q, ml.attn_proj_s, sl.attn_proj_b, eng->d_attn_out, eng->d_x);
+        } else if (eng->use_fp8 == 1) {
+            gemv_attn_proj_w8_kernel<B, false><<<D_MODEL / 2, 64, 0, stream>>>(
+                ml.attn_proj_q, ml.attn_proj_s, sl.attn_proj_b, eng->d_attn_out, eng->d_x);
+        } else {
+            gemv_attn_proj_v7_kernel<B><<<D_MODEL / 2, 64, 0, stream>>>(
+                ml.attn_proj_w, sl.attn_proj_b, eng->d_attn_out, eng->d_x);
+        }
 
         // 5. 1-warp zero-smem ln_2
         layernorm_1280_1warp_kernel<<<B, 32, 0, stream>>>(
             eng->d_x, sl.ln2_w, sl.ln2_b, eng->d_h);
 
         // 6. mlp.c_fc + gelu_new (WPB=4 -> 1280 blocks x 128T)
-        gemv_k1280_v7_kernel<B, 4, 2><<<(D_FF + 3) / 4, 128, 0, stream>>>(
-            ml.c_fc_w, sl.c_fc_b, eng->d_h, eng->d_ff, D_FF,
-            nullptr, nullptr, nullptr, 0, 0);
+        if (eng->use_fp8 == 2) {
+            gemv_k1280_w8_kernel<B, 4, 2, true><<<(D_FF + 3) / 4, 128, 0, stream>>>(
+                ml.c_fc_q, ml.c_fc_s, sl.c_fc_b, eng->d_h, eng->d_ff, D_FF,
+                nullptr, nullptr, nullptr, 0, 0);
+        } else if (eng->use_fp8 == 1) {
+            gemv_k1280_w8_kernel<B, 4, 2, false><<<(D_FF + 3) / 4, 128, 0, stream>>>(
+                ml.c_fc_q, ml.c_fc_s, sl.c_fc_b, eng->d_h, eng->d_ff, D_FF,
+                nullptr, nullptr, nullptr, 0, 0);
+        } else {
+            gemv_k1280_v7_kernel<B, 4, 2><<<(D_FF + 3) / 4, 128, 0, stream>>>(
+                ml.c_fc_w, sl.c_fc_b, eng->d_h, eng->d_ff, D_FF,
+                nullptr, nullptr, nullptr, 0, 0);
+        }
 
         // 7. 5-warp mlp.c_proj + residual (1280 blocks x 160T)
-        gemv_k5120_v7_resid_kernel<B><<<D_MODEL, 160, 0, stream>>>(
-            ml.mlp_proj_w, sl.mlp_proj_b, eng->d_ff, eng->d_x);
+        if (eng->use_fp8 == 2) {
+            gemv_k5120_w8_resid_kernel<B, true><<<D_MODEL, 160, 0, stream>>>(
+                ml.mlp_proj_q, ml.mlp_proj_s, sl.mlp_proj_b, eng->d_ff, eng->d_x);
+        } else if (eng->use_fp8 == 1) {
+            gemv_k5120_w8_resid_kernel<B, false><<<D_MODEL, 160, 0, stream>>>(
+                ml.mlp_proj_q, ml.mlp_proj_s, sl.mlp_proj_b, eng->d_ff, eng->d_x);
+        } else {
+            gemv_k5120_v7_resid_kernel<B><<<D_MODEL, 160, 0, stream>>>(
+                ml.mlp_proj_w, sl.mlp_proj_b, eng->d_ff, eng->d_x);
+        }
     }
 
     // 1-warp fused double LayerNorm (ln_f -> final_norm)
@@ -487,6 +630,10 @@ static cudaGraphExec_t get_or_capture_graph(
 extern "C" {
 
 GptEngine* gpt_engine_create(int max_batch, int max_seq_len, int num_models) {
+    return gpt_engine_create_ex(max_batch, max_seq_len, num_models, 0);
+}
+
+GptEngine* gpt_engine_create_ex(int max_batch, int max_seq_len, int num_models, int use_fp8) {
     if (max_batch < 1 || max_batch > 6) {
         fprintf(stderr, "[gpt_engine] max_batch must be 1..6, got %d\n", max_batch);
         return nullptr;
@@ -495,6 +642,7 @@ GptEngine* gpt_engine_create(int max_batch, int max_seq_len, int num_models) {
     eng->max_batch = max_batch;
     eng->max_seq_len = max_seq_len;
     eng->num_models = num_models;
+    eng->use_fp8 = (use_fp8 == 2) ? 2 : (use_fp8 ? 1 : 0);
 
     if (cublasCreate(&eng->cublas) != CUBLAS_STATUS_SUCCESS ||
         cublasCreate(&eng->fwd_cublas) != CUBLAS_STATUS_SUCCESS) {
@@ -506,7 +654,10 @@ GptEngine* gpt_engine_create(int max_batch, int max_seq_len, int num_models) {
     // Keep FP32 accumulation on Tensor Cores
     cublasSetMathMode(eng->cublas, CUBLAS_DEFAULT_MATH);
     cublasSetMathMode(eng->fwd_cublas, CUBLAS_DEFAULT_MATH);
-    if (cudaStreamCreateWithFlags(&eng->own_stream, cudaStreamNonBlocking) != cudaSuccess) {
+    if (cudaStreamCreateWithFlags(&eng->own_stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&eng->fwd_stream, cudaStreamNonBlocking) != cudaSuccess) {
+        if (eng->fwd_stream) cudaStreamDestroy(eng->fwd_stream);
+        if (eng->own_stream) cudaStreamDestroy(eng->own_stream);
         cublasDestroy(eng->fwd_cublas);
         cublasDestroy(eng->cublas);
         delete eng;
@@ -541,11 +692,26 @@ GptEngine* gpt_engine_create(int max_batch, int max_seq_len, int num_models) {
     for (int m = 0; m < num_models; ++m) {
         for (int l = 0; l < GPT_N_LAYERS; ++l) {
             auto& ml = eng->model_layers[m * GPT_N_LAYERS + l];
-            ml.c_attn_w    = (half*)eng->alloc_gpu((size_t)(3 * D_MODEL) * D_MODEL * sizeof(half));
-            ml.attn_proj_w = (half*)eng->alloc_gpu((size_t)D_MODEL * D_MODEL * sizeof(half));
-            ml.c_fc_w      = (half*)eng->alloc_gpu((size_t)D_FF * D_MODEL * sizeof(half));
-            ml.mlp_proj_w  = (half*)eng->alloc_gpu((size_t)D_MODEL * D_FF * sizeof(half));
+            if (eng->use_fp8) {
+                ml.c_attn_q    = (uint8_t*)eng->alloc_gpu((size_t)(3 * D_MODEL) * D_MODEL * sizeof(uint8_t));
+                ml.c_attn_s    = (float*)eng->alloc_gpu((size_t)(3 * D_MODEL) * sizeof(float));
+                ml.attn_proj_q = (uint8_t*)eng->alloc_gpu((size_t)D_MODEL * D_MODEL * sizeof(uint8_t));
+                ml.attn_proj_s = (float*)eng->alloc_gpu((size_t)D_MODEL * sizeof(float));
+                ml.c_fc_q      = (uint8_t*)eng->alloc_gpu((size_t)D_FF * D_MODEL * sizeof(uint8_t));
+                ml.c_fc_s      = (float*)eng->alloc_gpu((size_t)D_FF * sizeof(float));
+                ml.mlp_proj_q  = (uint8_t*)eng->alloc_gpu((size_t)D_MODEL * D_FF * sizeof(uint8_t));
+                ml.mlp_proj_s  = (float*)eng->alloc_gpu((size_t)D_MODEL * sizeof(float));
+            } else {
+                ml.c_attn_w    = (half*)eng->alloc_gpu((size_t)(3 * D_MODEL) * D_MODEL * sizeof(half));
+                ml.attn_proj_w = (half*)eng->alloc_gpu((size_t)D_MODEL * D_MODEL * sizeof(half));
+                ml.c_fc_w      = (half*)eng->alloc_gpu((size_t)D_FF * D_MODEL * sizeof(half));
+                ml.mlp_proj_w  = (half*)eng->alloc_gpu((size_t)D_MODEL * D_FF * sizeof(half));
+            }
         }
+    }
+    if (eng->use_fp8) {
+        eng->dequant_w = (half*)eng->alloc_gpu((size_t)D_FF * D_MODEL * sizeof(half));
+        cudaEventCreateWithFlags(&eng->dequant_done_evt, cudaEventDisableTiming);
     }
 
     // Static KV cache
@@ -573,6 +739,21 @@ GptEngine* gpt_engine_create(int max_batch, int max_seq_len, int num_models) {
     cudaFuncSetAttribute(gemv_k1280_v7_kernel<4, 4, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 0);
     cudaFuncSetAttribute(gemv_k1280_v7_kernel<4, 4, 3>, cudaFuncAttributePreferredSharedMemoryCarveout, 0);
     cudaFuncSetAttribute(gemv_attn_proj_v7_kernel<4>,   cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+    if (eng->use_fp8 == 1) {
+        cudaFuncSetAttribute(gemv_k1280_w8_kernel<1, 4, 4, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+        cudaFuncSetAttribute(gemv_k1280_w8_kernel<1, 4, 2, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+        cudaFuncSetAttribute(gemv_attn_proj_w8_kernel<1, false>,   cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+        cudaFuncSetAttribute(gemv_k1280_w8_kernel<4, 4, 4, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+        cudaFuncSetAttribute(gemv_k1280_w8_kernel<4, 4, 2, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+        cudaFuncSetAttribute(gemv_attn_proj_w8_kernel<4, false>,   cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+    } else if (eng->use_fp8 == 2) {
+        cudaFuncSetAttribute(gemv_k1280_w8_kernel<1, 4, 4, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+        cudaFuncSetAttribute(gemv_k1280_w8_kernel<1, 4, 2, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+        cudaFuncSetAttribute(gemv_attn_proj_w8_kernel<1, true>,   cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+        cudaFuncSetAttribute(gemv_k1280_w8_kernel<4, 4, 4, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+        cudaFuncSetAttribute(gemv_k1280_w8_kernel<4, 4, 2, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+        cudaFuncSetAttribute(gemv_attn_proj_w8_kernel<4, true>,   cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+    }
 
     eng->d_seen_mask  = (uint32_t*)eng->alloc_gpu((size_t)max_batch * MASK_WORDS * sizeof(uint32_t));
     eng->d_rng_state  = (uint64_t*)eng->alloc_gpu((size_t)max_batch * sizeof(uint64_t));
@@ -596,6 +777,8 @@ void gpt_engine_destroy(GptEngine* eng) {
     if (!eng) return;
     eng->clear_graphs();
     if (eng->h_finished_pin) cudaFreeHost(eng->h_finished_pin);
+    if (eng->dequant_done_evt) cudaEventDestroy(eng->dequant_done_evt);
+    if (eng->fwd_stream) cudaStreamDestroy(eng->fwd_stream);
     if (eng->own_stream) cudaStreamDestroy(eng->own_stream);
     if (eng->fwd_cublas) cublasDestroy(eng->fwd_cublas);
     if (eng->cublas) cublasDestroy(eng->cublas);
@@ -603,6 +786,8 @@ void gpt_engine_destroy(GptEngine* eng) {
     auto f = [](void* p) { if (p) cudaFree(p); };
     f(eng->audio_emb); f(eng->pos_emb); f(eng->ln_f_w); f(eng->ln_f_b);
     f(eng->final_norm_w); f(eng->final_norm_b); f(eng->lm_head_w); f(eng->lm_head_b);
+    f(eng->dequant_w);
+    f(eng->p_host_in_gpu); f(eng->f_host_in_gpu); f(eng->f_host_out_gpu);
     for (int l = 0; l < GPT_N_LAYERS; ++l) {
         auto& sl = eng->shared_layers[l];
         f(sl.ln1_w); f(sl.ln1_b); f(sl.c_attn_b); f(sl.attn_proj_b);
@@ -610,6 +795,8 @@ void gpt_engine_destroy(GptEngine* eng) {
     }
     for (auto& ml : eng->model_layers) {
         f(ml.c_attn_w); f(ml.attn_proj_w); f(ml.c_fc_w); f(ml.mlp_proj_w);
+        f(ml.c_attn_q); f(ml.c_attn_s); f(ml.attn_proj_q); f(ml.attn_proj_s);
+        f(ml.c_fc_q); f(ml.c_fc_s); f(ml.mlp_proj_q); f(ml.mlp_proj_s);
     }
     f(eng->k_cache); f(eng->v_cache);
     f(eng->d_x); f(eng->d_h); f(eng->d_q); f(eng->d_attn_out); f(eng->d_ff);
@@ -688,13 +875,64 @@ int gpt_engine_set_model_layer(
     const void* mlp_proj_w_fp16,
     int is_device
 ) {
-    if (model_id < 0 || model_id >= eng->num_models || layer < 0 || layer >= GPT_N_LAYERS) return -1;
+    if (!eng || eng->use_fp8 || model_id < 0 || model_id >= eng->num_models || layer < 0 || layer >= GPT_N_LAYERS) return -1;
     auto& ml = eng->model_layers[model_id * GPT_N_LAYERS + layer];
     if (copy_tensor(ml.c_attn_w,    c_attn_w_fp16,    (size_t)(3 * D_MODEL) * D_MODEL * sizeof(half), is_device)) return -1;
     if (copy_tensor(ml.attn_proj_w, attn_proj_w_fp16, (size_t)D_MODEL * D_MODEL * sizeof(half), is_device)) return -1;
     if (copy_tensor(ml.c_fc_w,      c_fc_w_fp16,      (size_t)D_FF * D_MODEL * sizeof(half), is_device)) return -1;
     if (copy_tensor(ml.mlp_proj_w,  mlp_proj_w_fp16,  (size_t)D_MODEL * D_FF * sizeof(half), is_device)) return -1;
     return 0;
+}
+
+int gpt_engine_set_model_layer_fp8(
+    GptEngine* eng,
+    int model_id,
+    int layer,
+    const uint8_t* c_attn_q,
+    const float* c_attn_s,
+    const uint8_t* attn_proj_q,
+    const float* attn_proj_s,
+    const uint8_t* c_fc_q,
+    const float* c_fc_s,
+    const uint8_t* mlp_proj_q,
+    const float* mlp_proj_s,
+    int is_device
+) {
+    if (!eng || !eng->use_fp8 || model_id < 0 || model_id >= eng->num_models || layer < 0 || layer >= GPT_N_LAYERS) return -1;
+    auto& ml = eng->model_layers[model_id * GPT_N_LAYERS + layer];
+    if (copy_tensor(ml.c_attn_q,    c_attn_q,    (size_t)(3 * D_MODEL) * D_MODEL * sizeof(uint8_t), is_device)) return -1;
+    if (copy_tensor(ml.c_attn_s,    c_attn_s,    (size_t)(3 * D_MODEL) * sizeof(float), is_device)) return -1;
+    if (copy_tensor(ml.attn_proj_q, attn_proj_q, (size_t)D_MODEL * D_MODEL * sizeof(uint8_t), is_device)) return -1;
+    if (copy_tensor(ml.attn_proj_s, attn_proj_s, (size_t)D_MODEL * sizeof(float), is_device)) return -1;
+    if (copy_tensor(ml.c_fc_q,      c_fc_q,      (size_t)D_FF * D_MODEL * sizeof(uint8_t), is_device)) return -1;
+    if (copy_tensor(ml.c_fc_s,      c_fc_s,      (size_t)D_FF * sizeof(float), is_device)) return -1;
+    if (copy_tensor(ml.mlp_proj_q,  mlp_proj_q,  (size_t)D_MODEL * D_FF * sizeof(uint8_t), is_device)) return -1;
+    if (copy_tensor(ml.mlp_proj_s,  mlp_proj_s,  (size_t)D_MODEL * sizeof(float), is_device)) return -1;
+    return 0;
+}
+
+int gpt_engine_set_model_layer_int8(
+    GptEngine* eng,
+    int model_id,
+    int layer,
+    const int8_t* c_attn_q,
+    const float* c_attn_s,
+    const int8_t* attn_proj_q,
+    const float* attn_proj_s,
+    const int8_t* c_fc_q,
+    const float* c_fc_s,
+    const int8_t* mlp_proj_q,
+    const float* mlp_proj_s,
+    int is_device
+) {
+    if (!eng || eng->use_fp8 != 2) return -1;
+    return gpt_engine_set_model_layer_fp8(
+        eng, model_id, layer,
+        reinterpret_cast<const uint8_t*>(c_attn_q), c_attn_s,
+        reinterpret_cast<const uint8_t*>(attn_proj_q), attn_proj_s,
+        reinterpret_cast<const uint8_t*>(c_fc_q), c_fc_s,
+        reinterpret_cast<const uint8_t*>(mlp_proj_q), mlp_proj_s,
+        is_device);
 }
 
 int gpt_engine_forward(
@@ -862,6 +1100,99 @@ int gpt_engine_generate_batch(
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     return 0;
+}
+
+int gpt_engine_forward_host(
+    GptEngine* eng,
+    int model_id,
+    const void* inputs_embeds_fp16_host,
+    int seq_len,
+    void* out_hidden_fp32_host,
+    void* cuda_stream
+) {
+    if (!eng || !inputs_embeds_fp16_host || !out_hidden_fp32_host) return -1;
+    if (model_id < 0 || model_id >= eng->num_models || seq_len <= 0) return -1;
+    if (ensure_f_host_staging(eng, seq_len) != 0) return -1;
+    cudaStream_t stream = cuda_stream ? (cudaStream_t)cuda_stream : eng->fwd_stream;
+    CUDA_CHECK(cudaMemcpyAsync(
+        eng->f_host_in_gpu, inputs_embeds_fp16_host,
+        (size_t)seq_len * D_MODEL * sizeof(half), cudaMemcpyHostToDevice, stream));
+    if (gpt_engine_forward(eng, model_id, eng->f_host_in_gpu, seq_len, eng->f_host_out_gpu, (void*)stream) != 0)
+        return -1;
+    CUDA_CHECK(cudaMemcpyAsync(
+        out_hidden_fp32_host, eng->f_host_out_gpu,
+        (size_t)seq_len * D_MODEL * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return 0;
+}
+
+int gpt_engine_prefill_logits_host(
+    GptEngine* eng,
+    int model_id,
+    const void* inputs_embeds_fp16_host,
+    int seq_len,
+    void* out_logits_fp32_host,
+    void* cuda_stream
+) {
+    if (!eng || !inputs_embeds_fp16_host || !out_logits_fp32_host) return -1;
+    if (model_id < 0 || model_id >= eng->num_models || seq_len <= 0) return -1;
+    if (ensure_p_host_staging(eng, seq_len) != 0) return -1;
+    cudaStream_t stream = cuda_stream ? (cudaStream_t)cuda_stream : eng->own_stream;
+    CUDA_CHECK(cudaMemcpyAsync(
+        eng->p_host_in_gpu, inputs_embeds_fp16_host,
+        (size_t)seq_len * D_MODEL * sizeof(half), cudaMemcpyHostToDevice, stream));
+    if (gpt_engine_prefill_logits(eng, model_id, eng->p_host_in_gpu, seq_len, eng->d_logits, (void*)stream) != 0)
+        return -1;
+    CUDA_CHECK(cudaMemcpyAsync(
+        out_logits_fp32_host, eng->d_logits,
+        (size_t)VOCAB_SIZE * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return 0;
+}
+
+int gpt_engine_generate_batch_host(
+    GptEngine* eng,
+    int model_id,
+    int batch_size,
+    const void* const* prompt_embeds_fp16_host_ptrs,
+    const int* prompt_lens,
+    int max_new_tokens,
+    float temperature,
+    float top_p,
+    int top_k,
+    float repetition_penalty,
+    int stop_token_id,
+    int penalize_placeholder_zero,
+    const uint64_t* seeds,
+    int* out_tokens_host,
+    int* out_lens_host,
+    void* cuda_stream
+) {
+    if (!eng || !prompt_embeds_fp16_host_ptrs || !prompt_lens) return -1;
+    if (batch_size < 1 || batch_size > eng->max_batch) return -1;
+    int total_rows = 0;
+    for (int b = 0; b < batch_size; ++b) {
+        if (prompt_lens[b] <= 0 || !prompt_embeds_fp16_host_ptrs[b]) return -1;
+        total_rows += prompt_lens[b];
+    }
+    if (ensure_p_host_staging(eng, total_rows) != 0) return -1;
+    cudaStream_t stream = cuda_stream ? (cudaStream_t)cuda_stream : eng->own_stream;
+
+    const void* gpu_ptrs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    size_t row_off = 0;
+    for (int b = 0; b < batch_size; ++b) {
+        half* dst = eng->p_host_in_gpu + row_off * D_MODEL;
+        CUDA_CHECK(cudaMemcpyAsync(
+            dst, prompt_embeds_fp16_host_ptrs[b],
+            (size_t)prompt_lens[b] * D_MODEL * sizeof(half), cudaMemcpyHostToDevice, stream));
+        gpu_ptrs[b] = dst;
+        row_off += (size_t)prompt_lens[b];
+    }
+    return gpt_engine_generate_batch(
+        eng, model_id, batch_size, gpu_ptrs, prompt_lens,
+        max_new_tokens, temperature, top_p, top_k, repetition_penalty,
+        stop_token_id, penalize_placeholder_zero, seeds,
+        out_tokens_host, out_lens_host, (void*)stream);
 }
 
 int gpt_tf32_flash_attn_d64(

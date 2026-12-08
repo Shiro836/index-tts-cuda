@@ -3,7 +3,15 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CUDA_HOME="${CUDA_HOME:-/opt/cuda}"
 NVCC="$CUDA_HOME/bin/nvcc"
-HOST_CXX="${HOST_CXX:-/usr/bin/g++-15}"
+if [ -z "${HOST_CXX:-}" ]; then
+    if [ -x /usr/bin/g++-15 ]; then
+        HOST_CXX=/usr/bin/g++-15
+    elif [ -x /usr/bin/g++-14 ]; then
+        HOST_CXX=/usr/bin/g++-14
+    else
+        HOST_CXX=/usr/bin/g++
+    fi
+fi
 
 echo "Building libindextts_gpt.so (sm_89 + sm_120 + compute_89 PTX)..."
 "$NVCC" -O3 -std=c++17 \
@@ -13,6 +21,8 @@ echo "Building libindextts_gpt.so (sm_89 + sm_120 + compute_89 PTX)..."
     -gencode arch=compute_89,code=sm_120 \
     -gencode arch=compute_89,code=compute_89 \
     --expt-relaxed-constexpr \
+    -L "$CUDA_HOME/lib64" \
+    -Xlinker "-rpath,$CUDA_HOME/lib64" \
     -shared \
     -o "$DIR/libindextts_gpt.so" \
     "$DIR/gpt_engine.cu" \

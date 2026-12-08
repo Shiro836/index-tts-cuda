@@ -90,7 +90,7 @@ def build_semantic_model(path_='./models/tts/maskgct/ckpt/wav2vec2bert_stats.pt'
         bert_path
     )
     semantic_model.eval()
-    stat_mean_var = torch.load(path_)
+    stat_mean_var = torch.load(path_, map_location="cpu")
     semantic_mean = stat_mean_var["mean"]
     semantic_std = torch.sqrt(stat_mean_var["var"])
     return semantic_model, semantic_mean, semantic_std

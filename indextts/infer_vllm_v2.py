@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import random
 import re
@@ -11,6 +12,7 @@ from typing import List
 import uuid
 
 import librosa
+import numpy as np
 import torch
 import torchaudio
 # from torch.nn.utils.rnn import pad_sequence
@@ -373,7 +375,55 @@ class IndexTTS2:
                 share the default CUDA stream (kernels still serialize) and activation
                 VRAM grows per concurrent worker — measure before raising.
         """
-        if device is not None:
+        # Full-CUDA 3-stage mode (zero PyTorch CUDA when GPT + s2mel + BigVGAN are all pure CUDA
+        # and auxiliary encoders are offloaded to CPU). Every knob stays individually env-gated for
+        # instant rollback.
+        _full_cuda_env = os.environ.get("FULL_CUDA", "0").strip().lower() in ("1", "true", "yes", "on")
+        self.gpt_engine_mode = os.environ.get(
+            "GPT_ENGINE", "cuda" if _full_cuda_env else "vllm"
+        ).strip().lower()
+        if self.gpt_engine_mode not in ("vllm", "cuda"):
+            raise ValueError(f"Unsupported GPT_ENGINE={self.gpt_engine_mode!r}; expected 'vllm' or 'cuda'")
+
+        self.s2mel_engine_mode = os.environ.get(
+            "S2MEL_ENGINE", "cuda" if _full_cuda_env else "torch"
+        ).strip().lower()
+        if self.s2mel_engine_mode not in ("torch", "cuda"):
+            raise ValueError(f"Unsupported S2MEL_ENGINE={self.s2mel_engine_mode!r}; expected 'torch' or 'cuda'")
+
+        self.vocoder_engine_mode = os.environ.get(
+            "VOCODER_ENGINE", "cuda" if _full_cuda_env else "torch"
+        ).strip().lower()
+        if self.vocoder_engine_mode not in ("torch", "cuda"):
+            raise ValueError(f"Unsupported VOCODER_ENGINE={self.vocoder_engine_mode!r}; expected 'torch' or 'cuda'")
+
+        self.cpu_offload_enabled = os.environ.get(
+            "CPU_OFFLOAD", "1" if _full_cuda_env else "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
+        self.cpu_offload_int8 = os.environ.get("CPU_OFFLOAD_INT8", "1").strip().lower() in ("1", "true", "yes", "on")
+        self.cpu_tucker_conformer = os.environ.get("CPU_TUCKER_CONFORMER", "0").strip().lower() in ("1", "true", "yes", "on")
+
+        self.s2mel_mode = os.environ.get("S2MEL_MODE", "cfg").strip().lower()
+        if self.s2mel_mode not in ("cfg", "warm4nfe"):
+            raise ValueError(f"Unsupported S2MEL_MODE={self.s2mel_mode!r}; expected 'cfg' or 'warm4nfe'")
+
+        self.full_cuda = (
+            self.gpt_engine_mode == "cuda"
+            and self.s2mel_engine_mode == "cuda"
+            and self.vocoder_engine_mode == "cuda"
+            and self.cpu_offload_enabled
+            and qwen_emo_mode == "disabled"
+        )
+        # When every neural stage runs in our pure C++/CUDA libraries and all auxiliaries
+        # live on CPU, PyTorch never initializes CUDA (eliminating ~4+ GiB context/allocator overhead).
+        self.no_torch_cuda = self.full_cuda
+
+        if self.no_torch_cuda:
+            self.device = "cpu"
+            self.is_fp16 = False
+            self.use_cuda_kernel = False
+            logger.info(">> Full-CUDA 3-stage mode active (zero PyTorch CUDA; all 3 neural stages in C++/CUDA)")
+        elif device is not None:
             self.device = device
             self.is_fp16 = False if device == "cpu" else is_fp16
             self.use_cuda_kernel = use_cuda_kernel is not None and use_cuda_kernel and device.startswith("cuda")
@@ -391,19 +441,26 @@ class IndexTTS2:
             self.use_cuda_kernel = False
             logger.info(">> Be patient, it may take a while to run in CPU mode.")
 
-        if os.environ.get("TTS_TF32") == "1" and torch.cuda.is_available():
+        if not self.no_torch_cuda and os.environ.get("TTS_TF32") == "1" and torch.cuda.is_available():
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
             torch.set_float32_matmul_precision("high")
             logger.info(">> TF32 enabled for FP32 matmul/cuDNN (TTS_TF32=1; s2mel/BigVGAN remain FP32)")
 
-        self._use_streams = os.environ.get("TTS_STREAMS") == "1" and torch.cuda.is_available()
+        self._use_streams = (
+            not self.no_torch_cuda
+            and os.environ.get("TTS_STREAMS") == "1"
+            and torch.cuda.is_available()
+        )
         self._thread_local = threading.local()
         # Serialize concurrent s2mel+BigVGAN tails so sentence 0 gets full SM throughput for TTFA
         # while still overlapping freely with CudaGptEngine decode and CPU code_aligner.
         self._s2mel_lock = threading.Lock()
 
-        if offload_device:
+        if self.no_torch_cuda:
+            self.gpt_device = "cpu"
+            self.device = "cpu"
+        elif offload_device:
             self.gpt_device = self.device
             self.device = offload_device
         else:
@@ -456,19 +513,25 @@ class IndexTTS2:
         # touches CUDA: vLLM's _maybe_force_spawn falls back to the (much slower)
         # spawn start method once the parent holds a CUDA context, and QwenEmotion
         # must not be mutating CUDA_VISIBLE_DEVICES while they boot.
-        self.gpt_engine_mode = os.environ.get("GPT_ENGINE", "vllm").strip().lower()
-        if self.gpt_engine_mode not in ("vllm", "cuda"):
-            raise ValueError(f"Unsupported GPT_ENGINE={self.gpt_engine_mode!r}; expected 'vllm' or 'cuda'")
         self.cuda_gpt_engine = None
+        self.cuda_s2mel_engine = None
+        self.cuda_bigvgan_engine = None
 
         self.single_engine_lora = bool(single_engine_lora)
         self.lora_peft_dir = lora_peft_dir
         if self.gpt_engine_mode == "cuda":
             from indextts.gpt.cuda_gpt_engine import CudaGptEngine
             max_batch = int(os.environ.get("GPT_CUDA_MAX_BATCH", "4"))
+            max_seq = int(os.environ.get("GPT_CUDA_MAX_SEQ", "1818"))
+            gpt_quant = os.environ.get("GPT_QUANT", "fp16").strip().lower()
             model_dirs = {0: base_model_dir, 1: adapter_model_dir} if self.dual_mode else {0: primary_dir}
             self.cuda_gpt_engine = CudaGptEngine(
-                model_dirs, max_batch=max_batch, max_seq_len=1818, device=self.gpt_device
+                model_dirs,
+                max_batch=max_batch,
+                max_seq_len=max_seq,
+                device=self.gpt_device,
+                no_torch_cuda=self.no_torch_cuda,
+                quant=gpt_quant,
             )
             adapter_engine = None
             base_engine = None
@@ -538,9 +601,18 @@ class IndexTTS2:
             primary_view.model.gpt = torch.nn.Identity()
             primary_view.model.cuda_engine = self.cuda_gpt_engine
             primary_view.model.cuda_model_id = 1 if self.dual_mode else 0
-        self.gpt = primary_view.model.to(self.gpt_device)
+        if self.cpu_offload_enabled:
+            from indextts.utils.cpu_offload import apply_tucker_cond_cpu
+            apply_tucker_cond_cpu(
+                primary_view.model,
+                rank=int(os.environ.get("CPU_TUCKER_RANK", "128")),
+                use_int8=self.cpu_offload_int8,
+                enable_tucker=self.cpu_tucker_conformer,
+            )
+        gpt_aux_device = "cpu" if self.no_torch_cuda else self.gpt_device
+        self.gpt = primary_view.model.to(gpt_aux_device)
         self.gpt_path = os.path.join(primary_dir, self.cfg.gpt_checkpoint)
-        if self.is_fp16:
+        if self.is_fp16 and not self.no_torch_cuda:
             _half_with_fp32_layernorm(self.gpt)
         self.gpt.eval()
 
@@ -560,8 +632,8 @@ class IndexTTS2:
             # and re-running the fp16 conversion over them would register the LayerNorm
             # casting hooks a second time.
             for child_name in VIEW_PRIVATE_CHILDREN:
-                child = getattr(base_view.model, child_name).to(self.gpt_device)
-                if self.is_fp16:
+                child = getattr(base_view.model, child_name).to(gpt_aux_device)
+                if self.is_fp16 and not self.no_torch_cuda:
                     _half_with_fp32_layernorm(child)
             base_view.model.eval()
             self.views["base"] = base_view
@@ -578,7 +650,7 @@ class IndexTTS2:
         self.bpe_path = os.path.join(primary_dir, "bpe.model")
         self.tokenizer = primary_view.tokenizer
 
-        if self.use_cuda_kernel:
+        if self.use_cuda_kernel and self.vocoder_engine_mode == "torch":
             # preload the CUDA kernel for BigVGAN
             try:
                 # Preload the same loader the s2mel vocoder uses. The sibling
@@ -601,90 +673,151 @@ class IndexTTS2:
             os.path.join(self.model_dir, self.cfg.w2v_stat),
             os.path.join(self.model_dir, "w2v-bert-2.0")
         )
-        self.ref_device = ref_device or self.device
-        self.semantic_model = self.semantic_model.to(self.ref_device)
-        if self.is_fp16:
-            _half_with_fp32_layernorm(self.semantic_model)
-        self.semantic_model.eval()
-        self.semantic_mean = self.semantic_mean.to(self.ref_device)
-        self.semantic_std = self.semantic_std.to(self.ref_device)
+        if self.cpu_offload_enabled or self.no_torch_cuda:
+            from indextts.utils.cpu_offload import truncate_w2v_bert_17l
+            self.ref_device = "cpu"
+            self.semantic_model = truncate_w2v_bert_17l(
+                self.semantic_model, use_int8=self.cpu_offload_int8
+            )
+            self.semantic_mean = self.semantic_mean.to("cpu", dtype=torch.float32)
+            self.semantic_std = self.semantic_std.to("cpu", dtype=torch.float32)
+            logger.info(
+                f">> semantic_model offloaded to CPU (17L truncated, int8={self.cpu_offload_int8}, 0 MiB VRAM)"
+            )
+        else:
+            self.ref_device = ref_device or self.device
+            self.semantic_model = self.semantic_model.to(self.ref_device)
+            if self.is_fp16:
+                _half_with_fp32_layernorm(self.semantic_model)
+            self.semantic_model.eval()
+            self.semantic_mean = self.semantic_mean.to(self.ref_device)
+            self.semantic_std = self.semantic_std.to(self.ref_device)
 
         semantic_codec = build_semantic_codec(self.cfg.semantic_codec)
         semantic_code_ckpt = os.path.join(self.model_dir, "semantic_codec/model.safetensors")
         safetensors.torch.load_model(semantic_codec, semantic_code_ckpt)
-        self.semantic_codec = semantic_codec.to(self.device)
-        if self.is_fp16:
-            _half_with_fp32_layernorm(self.semantic_codec)
-        self.semantic_codec.eval()
-        logger.info('>> semantic_codec weights restored from: {}'.format(semantic_code_ckpt))
+        if self.cpu_offload_enabled or self.no_torch_cuda:
+            from indextts.utils.cpu_offload import strip_semantic_codec_decoder
+            self.semantic_codec = strip_semantic_codec_decoder(semantic_codec)
+            logger.info(
+                f">> semantic_codec offloaded to CPU (dead decoder stripped, 0 MiB VRAM): {semantic_code_ckpt}"
+            )
+        else:
+            self.semantic_codec = semantic_codec.to(self.device)
+            if self.is_fp16:
+                _half_with_fp32_layernorm(self.semantic_codec)
+            self.semantic_codec.eval()
+            logger.info('>> semantic_codec weights restored from: {}'.format(semantic_code_ckpt))
 
         s2mel_path = os.path.join(self.model_dir, self.cfg.s2mel_checkpoint)
-        s2mel = MyModel(self.cfg.s2mel, use_gpt_latent=True)
-        s2mel, _, _, _ = load_checkpoint2(
-            s2mel,
-            None,
-            s2mel_path,
-            load_only_params=True,
-            ignore_modules=[],
-            is_distributed=False,
-        )
-        self.s2mel = s2mel.to(self.device)
-        if self.is_fp16:
-            _half_with_fp32_layernorm(self.s2mel)
-        self._s2mel_bf16 = os.environ.get("S2MEL_BF16") == "1" and not self.is_fp16
-        if self._s2mel_bf16:
-            # Force FP32 Tensor Core accumulation so BF16 hits the full-rate bf16/f32 path without reduced-precision drift.
-            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
-            self.s2mel.models['cfm'] = self.s2mel.models['cfm'].to(torch.bfloat16)
-            est = self.s2mel.models['cfm'].estimator
-            for te_name in ("t_embedder", "t_embedder2"):
-                te = getattr(est, te_name, None)
-                if te is not None and hasattr(te, "freqs"):
-                    te.freqs = te.freqs.float()
-            logger.info(">> s2mel CFM enabled in BF16->FP32 (S2MEL_BF16=1; BigVGAN/conformer/semantic_codec remain FP32/TF32)")
-        # real upper bound is prompt_condition + 1.72 * codes ≈ 2.4k positions at the
-        # 120-token sentence cap; 8192 wasted a few hundred MB of preallocated cache
-        self.s2mel.models['cfm'].estimator.setup_caches(max_batch_size=1, max_seq_length=4096)
-        if os.environ.get("S2MEL_OPT") == "1":
-            removed = self.s2mel.models['cfm'].enable_fast_path()
-            logger.info(f">> s2mel fast path enabled (S2MEL_OPT=1, removed {removed} weight_norms)")
-        if os.environ.get("S2MEL_COMPILE") == "1":
-            self.s2mel.models['cfm'].enable_torch_compile()
-            logger.info(">> s2mel estimator compiled (S2MEL_COMPILE=1)")
-        self.s2mel.eval()
-        logger.info(f">> s2mel weights restored from: {s2mel_path}")
+        self._s2mel_bf16 = False
+        if self.s2mel_engine_mode == "cuda":
+            from indextts.s2mel.cuda_s2mel_engine import CudaS2MelEngine
+            s2mel_max_frames = int(os.environ.get("S2MEL_CUDA_MAX_FRAMES", "4096"))
+            use_graphs = os.environ.get("S2MEL_CUDA_GRAPHS", "1").strip().lower() not in ("0", "false", "off")
+            if self.s2mel_mode == "warm4nfe":
+                warm_ckpt = os.environ.get("S2MEL_WARM_CKPT", "").strip()
+                if not warm_ckpt or not os.path.isfile(warm_ckpt):
+                    raise FileNotFoundError(
+                        f"S2MEL_MODE=warm4nfe requires S2MEL_WARM_CKPT pointing to best.pt (got {warm_ckpt!r})"
+                    )
+                self.cuda_s2mel_engine = CudaS2MelEngine.from_warm_4nfe_checkpoint(
+                    warm_ckpt_pt=warm_ckpt,
+                    base_s2mel_pth=s2mel_path,
+                    semantic_codec_safetensors=semantic_code_ckpt,
+                    max_total_frames=s2mel_max_frames,
+                    enable_cfg=False,
+                    enable_cuda_graphs=use_graphs,
+                )
+            else:
+                self.cuda_s2mel_engine = CudaS2MelEngine.from_prod_checkpoint(
+                    s2mel_pth=s2mel_path,
+                    semantic_codec_safetensors=semantic_code_ckpt,
+                    max_total_frames=s2mel_max_frames,
+                    enable_cfg=True,
+                    enable_cuda_graphs=use_graphs,
+                )
+            self.s2mel = None
+            logger.info(
+                f">> CudaS2MelEngine ready (mode={self.s2mel_mode}, has_gpt_layer={self.cuda_s2mel_engine.has_gpt_layer}, "
+                f"enable_cfg={self.cuda_s2mel_engine.enable_cfg}, VRAM={self.cuda_s2mel_engine.vram_bytes / (1024*1024):.1f} MiB)"
+            )
+        else:
+            s2mel = MyModel(self.cfg.s2mel, use_gpt_latent=True)
+            s2mel, _, _, _ = load_checkpoint2(
+                s2mel,
+                None,
+                s2mel_path,
+                load_only_params=True,
+                ignore_modules=[],
+                is_distributed=False,
+            )
+            self.s2mel = s2mel.to(self.device)
+            if self.is_fp16:
+                _half_with_fp32_layernorm(self.s2mel)
+            self._s2mel_bf16 = os.environ.get("S2MEL_BF16") == "1" and not self.is_fp16
+            if self._s2mel_bf16:
+                # Force FP32 Tensor Core accumulation so BF16 hits the full-rate bf16/f32 path without reduced-precision drift.
+                torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+                self.s2mel.models['cfm'] = self.s2mel.models['cfm'].to(torch.bfloat16)
+                est = self.s2mel.models['cfm'].estimator
+                for te_name in ("t_embedder", "t_embedder2"):
+                    te = getattr(est, te_name, None)
+                    if te is not None and hasattr(te, "freqs"):
+                        te.freqs = te.freqs.float()
+                logger.info(">> s2mel CFM enabled in BF16->FP32 (S2MEL_BF16=1; BigVGAN/conformer/semantic_codec remain FP32/TF32)")
+            # real upper bound is prompt_condition + 1.72 * codes ≈ 2.4k positions at the
+            # 120-token sentence cap; 8192 wasted a few hundred MB of preallocated cache
+            self.s2mel.models['cfm'].estimator.setup_caches(max_batch_size=1, max_seq_length=4096)
+            if os.environ.get("S2MEL_OPT") == "1":
+                removed = self.s2mel.models['cfm'].enable_fast_path()
+                logger.info(f">> s2mel fast path enabled (S2MEL_OPT=1, removed {removed} weight_norms)")
+            if os.environ.get("S2MEL_COMPILE") == "1":
+                self.s2mel.models['cfm'].enable_torch_compile()
+                logger.info(">> s2mel estimator compiled (S2MEL_COMPILE=1)")
+            self.s2mel.eval()
+            logger.info(f">> s2mel weights restored from: {s2mel_path}")
 
         # load campplus_model
-        # campplus_ckpt_path = hf_hub_download(
-        #     "funasr/campplus", filename="campplus_cn_common.bin", cache_dir=os.path.join(self.model_dir, "campplus")
-        # )
         campplus_ckpt_path = os.path.join(self.model_dir, "campplus/campplus_cn_common.bin")
         campplus_model = CAMPPlus(feat_dim=80, embedding_size=192)
         campplus_model.load_state_dict(torch.load(campplus_ckpt_path, map_location="cpu"))
         self.campplus_model = campplus_model.to(self.ref_device)
-        if self.is_fp16:
+        if self.is_fp16 and self.ref_device != "cpu":
             _half_with_fp32_layernorm(self.campplus_model)
         self.campplus_model.eval()
-        logger.info(f">> campplus_model weights restored from: {campplus_ckpt_path}")
+        logger.info(f">> campplus_model weights restored from: {campplus_ckpt_path} ({self.ref_device})")
 
         bigvgan_name = self.cfg.vocoder.name
-        # self.bigvgan = bigvgan.BigVGAN.from_pretrained(bigvgan_name, use_cuda_kernel=False, cache_dir=os.path.join(self.model_dir, "bigvgan"))
-        self.bigvgan = bigvgan.BigVGAN.from_pretrained(
-            os.path.join(self.model_dir, "bigvgan"),
-            use_cuda_kernel=os.environ.get("BIGVGAN_CUDA_KERNEL") == "1",
-        )
-        self.bigvgan = self.bigvgan.to(self.device)
-        self.bigvgan.remove_weight_norm()
-        if self.is_fp16:
-            _half_with_fp32_layernorm(self.bigvgan)
-        self.bigvgan.eval()
-        logger.info(f">> bigvgan weights restored from: {bigvgan_name}")
+        bigvgan_dir = os.path.join(self.model_dir, "bigvgan")
+        if self.vocoder_engine_mode == "cuda":
+            from indextts.s2mel.cuda_bigvgan_engine import CudaBigVGANEngine
+            bigvgan_max_frames = int(os.environ.get("BIGVGAN_CUDA_MAX_FRAMES", "1024"))
+            self.cuda_bigvgan_engine = CudaBigVGANEngine.from_pretrained(
+                bigvgan_dir, max_mel_frames=bigvgan_max_frames
+            )
+            self.bigvgan = None
+            logger.info(
+                f">> CudaBigVGANEngine ready ({bigvgan_name}, "
+                f"VRAM={self.cuda_bigvgan_engine.vram_bytes / (1024*1024):.1f} MiB)"
+            )
+        else:
+            self.bigvgan = bigvgan.BigVGAN.from_pretrained(
+                bigvgan_dir,
+                use_cuda_kernel=os.environ.get("BIGVGAN_CUDA_KERNEL") == "1",
+            )
+            self.bigvgan = self.bigvgan.to(self.device)
+            self.bigvgan.remove_weight_norm()
+            if self.is_fp16:
+                _half_with_fp32_layernorm(self.bigvgan)
+            self.bigvgan.eval()
+            logger.info(f">> bigvgan weights restored from: {bigvgan_name}")
 
-        emo_matrix = torch.load(os.path.join(self.model_dir, self.cfg.emo_matrix))
+        emo_matrix = torch.load(os.path.join(self.model_dir, self.cfg.emo_matrix), map_location="cpu")
         self.emo_matrix = emo_matrix.to(self.device)
         self.emo_num = list(self.cfg.emo_num)
 
-        spk_matrix = torch.load(os.path.join(self.model_dir, self.cfg.spk_matrix))
+        spk_matrix = torch.load(os.path.join(self.model_dir, self.cfg.spk_matrix), map_location="cpu")
         self.spk_matrix = spk_matrix.to(self.device)
 
         self.emo_matrix = torch.split(self.emo_matrix, self.emo_num)
@@ -726,16 +859,31 @@ class IndexTTS2:
                 # (p50 70 ms / p99 208 ms per sentence, STATE §16-K), 16+ buys ~15% more
                 torch.set_num_threads(int(code_aligner_threads))
             self.code_aligner = CodeAligner(code_aligner_path, "cpu")
+            if self.cpu_offload_enabled and self.cpu_offload_int8:
+                from indextts.utils.cpu_offload import quantize_guard_or_aligner_cpu
+                quantize_guard_or_aligner_cpu(self.code_aligner, use_int8=True)
             self._align_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="align")
-            logger.info(f">> code aligner loaded from: {code_aligner_path} (CPU, {torch.get_num_threads()} threads)")
+            logger.info(
+                f">> code aligner loaded from: {code_aligner_path} "
+                f"(CPU, int8={self.cpu_offload_enabled and self.cpu_offload_int8}, {torch.get_num_threads()} threads)"
+            )
 
         self.phoneme_guard = None
         if phoneme_guard_path:
             from indextts.utils.phoneme_guard import CodePhonemeGuard
-            guard_dev = phoneme_guard_device or (self.device if torch.cuda.is_available() else "cpu")
+            if self.cpu_offload_enabled or self.no_torch_cuda:
+                guard_dev = "cpu"
+            else:
+                guard_dev = phoneme_guard_device or (self.device if torch.cuda.is_available() else "cpu")
             self.phoneme_guard = CodePhonemeGuard(phoneme_guard_path, guard_dev)
+            if (self.cpu_offload_enabled or self.no_torch_cuda) and self.cpu_offload_int8:
+                from indextts.utils.cpu_offload import quantize_guard_or_aligner_cpu
+                quantize_guard_or_aligner_cpu(self.phoneme_guard, use_int8=True)
             self._guard_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="guard")
-            logger.info(f">> phoneme guard loaded from: {phoneme_guard_path} ({guard_dev})")
+            logger.info(
+                f">> phoneme guard loaded from: {phoneme_guard_path} "
+                f"({guard_dev}, int8={(self.cpu_offload_enabled or self.no_torch_cuda) and self.cpu_offload_int8})"
+            )
         self._ref_inflight = {}
 
     def view_for_lang(self, lang):
@@ -780,21 +928,49 @@ class IndexTTS2:
                 status["qwen_emo"] = {"running": bool(engine.is_running), "errored": bool(engine.errored)}
             except Exception as ex:
                 status["qwen_emo"] = {"running": None, "errored": None, "error": str(ex)}
+        gpt_vram_mib = round(self.cuda_gpt_engine.vram_bytes / (1024 * 1024), 1) if self.cuda_gpt_engine is not None else 0.0
+        s2mel_vram_mib = round(self.cuda_s2mel_engine.vram_bytes / (1024 * 1024), 1) if self.cuda_s2mel_engine is not None else 0.0
+        vocoder_vram_mib = round(self.cuda_bigvgan_engine.vram_bytes / (1024 * 1024), 1) if self.cuda_bigvgan_engine is not None else 0.0
         return {
             "mode": "dual" if self.dual_mode else "single",
             "gpt_engine": self.gpt_engine_mode,
+            "gpt_quant": self.cuda_gpt_engine.quant if self.cuda_gpt_engine is not None else None,
+            "s2mel_engine": self.s2mel_engine_mode,
+            "s2mel_mode": self.s2mel_mode if self.cuda_s2mel_engine is not None else "torch",
+            "vocoder_engine": self.vocoder_engine_mode,
+            "cpu_offload": self.cpu_offload_enabled,
+            "full_cuda": self.full_cuda,
+            "no_torch_cuda": self.no_torch_cuda,
+            "vram_mib": {
+                "gpt": gpt_vram_mib,
+                "s2mel": s2mel_vram_mib,
+                "vocoder": vocoder_vram_mib,
+                "total_engines": round(gpt_vram_mib + s2mel_vram_mib + vocoder_vram_mib, 1),
+            },
             "phoneme_guard": self.phoneme_guard is not None,
             "engines": status,
         }
 
     def shutdown(self):
-        """Stop every EngineCore subprocess or in-process CUDA GPT engine."""
+        """Stop every EngineCore subprocess or in-process CUDA engine."""
         if self.cuda_gpt_engine is not None:
             try:
                 self.cuda_gpt_engine.shutdown()
                 logger.info(">> shut down CudaGptEngine")
             except Exception:
                 logger.exception(">> failed to shut down CudaGptEngine")
+        if self.cuda_s2mel_engine is not None:
+            try:
+                self.cuda_s2mel_engine.close()
+                logger.info(">> shut down CudaS2MelEngine")
+            except Exception:
+                logger.exception(">> failed to shut down CudaS2MelEngine")
+        if self.cuda_bigvgan_engine is not None:
+            try:
+                self.cuda_bigvgan_engine.close()
+                logger.info(">> shut down CudaBigVGANEngine")
+            except Exception:
+                logger.exception(">> failed to shut down CudaBigVGANEngine")
         engines = [(name, view.model.llm) for name, view in self.views.items()]
         if self.qwen_emo is not None:
             engines.append(("qwen_emo", self.qwen_emo.model))
@@ -876,10 +1052,17 @@ class IndexTTS2:
             feat = feat.to(self.dtype)
         style = self.campplus_model(feat.unsqueeze(0)).to(self.device)
 
-        prompt_condition = self.s2mel.models['length_regulator'](S_ref,
-                                                                 ylens=ref_target_lengths,
-                                                                 n_quantizers=3,
-                                                                 f0=None)[0]
+        if self.cuda_s2mel_engine is not None:
+            with self._s2mel_lock:
+                prompt_cond_np = self.cuda_s2mel_engine.compute_prompt_cond(
+                    S_ref, int(ref_target_lengths.item())
+                )
+            prompt_condition = torch.from_numpy(prompt_cond_np).unsqueeze(0)
+        else:
+            prompt_condition = self.s2mel.models['length_regulator'](S_ref,
+                                                                     ylens=ref_target_lengths,
+                                                                     n_quantizers=3,
+                                                                     f0=None)[0]
 
         # GPT conditioning latent + base emotion vector (pure function of reference wav).
         # Length semantics (shape[-1]) intentionally match the original call sites.
@@ -1009,68 +1192,143 @@ class IndexTTS2:
                 print(f"code len: {code_lens}")
 
             m_start_time = time.perf_counter()
-            use_speed = torch.zeros(spk_cond_emb.size(0)).to(self.gpt_device).long()
-            latent = gpt_model(
-                speech_conditioning_latent,
-                text_tokens,
-                torch.tensor([text_tokens.shape[-1]], device=self.gpt_device),
-                codes,
-                torch.tensor([codes.shape[-1]], device=self.gpt_device),
-                emo_cond_emb_gpt,
-                cond_mel_lengths=cond_lengths,
-                emo_cond_mel_lengths=emo_cond_lengths,
-                emo_vec=emovec,
-                use_speed=use_speed,
-            )
-            gpt_forward_dt = time.perf_counter() - m_start_time
+            if self.cuda_s2mel_engine is not None and not self.cuda_s2mel_engine.has_gpt_layer:
+                latent = None
+                gpt_forward_dt = 0.0
+            else:
+                use_speed = torch.zeros(spk_cond_emb.size(0)).to(self.gpt_device).long()
+                latent = gpt_model(
+                    speech_conditioning_latent,
+                    text_tokens,
+                    torch.tensor([text_tokens.shape[-1]], device=self.gpt_device),
+                    codes,
+                    torch.tensor([codes.shape[-1]], device=self.gpt_device),
+                    emo_cond_emb_gpt,
+                    cond_mel_lengths=cond_lengths,
+                    emo_cond_mel_lengths=emo_cond_lengths,
+                    emo_vec=emovec,
+                    use_speed=use_speed,
+                )
+                gpt_forward_dt = time.perf_counter() - m_start_time
 
-            latent = latent.to(self.device)
-            codes = codes.to(self.device)
+            if self.cuda_s2mel_engine is not None:
+                with self._s2mel_lock:
+                    m_start_time = time.perf_counter()
+                    default_steps = "4" if self.s2mel_mode == "warm4nfe" else "18"
+                    default_cfg = "0.0" if self.s2mel_mode == "warm4nfe" else "0.7"
+                    diffusion_steps = int(os.environ.get("S2MEL_STEPS", default_steps))
+                    inference_cfg_rate = float(os.environ.get("S2MEL_CFG_RATE", default_cfg))
+                    s2mel_seed_env = os.environ.get("S2MEL_SEED")
+                    seed = int(s2mel_seed_env) if s2mel_seed_env is not None else random.getrandbits(64)
+                    T_gen = max(1, int(code_len * 1.72))
 
-            with self._s2mel_lock, torch.amp.autocast(self.device.split(":")[0] if isinstance(self.device, str) else self.device.type, enabled=self.dtype is not None, dtype=self.dtype):
-                m_start_time = time.perf_counter()
-                diffusion_steps = int(os.environ.get("S2MEL_STEPS", "25"))
-                inference_cfg_rate = 0.7
-                latent = self.s2mel.models['gpt_layer'](latent)
-                S_infer = self.semantic_codec.quantizer.vq2emb(codes.unsqueeze(1))
-                S_infer = S_infer.transpose(1, 2)
-                S_infer = S_infer + latent
-                target_lengths = (code_lens * 1.72).long()
+                    if self.cuda_bigvgan_engine is not None:
+                        # Zero-copy GPU handoff: s2mel keeps [80, T_gen] FP32 mel on GPU and
+                        # BigVGAN-v2 consumes it directly on the same CUDA stream.
+                        self.cuda_s2mel_engine.infer(
+                            codes=codes[0],
+                            prompt_cond=prompt_condition,
+                            ref_mel=ref_mel,
+                            style=style,
+                            gpt_latent=latent,
+                            T_gen=T_gen,
+                            n_steps=diffusion_steps,
+                            cfg_rate=inference_cfg_rate,
+                            seed=seed,
+                            return_mel=False,
+                        )
+                        s2mel_dt = time.perf_counter() - m_start_time
 
-                cond = self.s2mel.models['length_regulator'](S_infer,
-                                                             ylens=target_lengths,
-                                                             n_quantizers=3,
-                                                             f0=None)[0]
-                cat_condition = torch.cat([prompt_condition, cond], dim=1)
-                if self._s2mel_bf16:
-                    dev_type = self.device.split(":")[0] if isinstance(self.device, str) else self.device.type
-                    with torch.amp.autocast(dev_type, dtype=torch.bfloat16):
+                        mel_dev_ptr = self.cuda_s2mel_engine.last_mel_device_ptr
+                        mel_frames = self.cuda_s2mel_engine.last_mel_frames
+                        m_start_time = time.perf_counter()
+                        wav_np = np.empty((mel_frames * 256,), dtype=np.float32)
+                        self.cuda_bigvgan_engine.forward_ptr(
+                            mel_ptr=mel_dev_ptr,
+                            T_mel=mel_frames,
+                            wav_ptr=wav_np.ctypes.data,
+                            mel_is_device=True,
+                            wav_is_device=False,
+                            cuda_stream=self.cuda_s2mel_engine.stream_ptr,
+                        )
+                        bigvgan_dt = time.perf_counter() - m_start_time
+                        wav = torch.from_numpy(wav_np).unsqueeze(0)
+                    else:
+                        mel_np = self.cuda_s2mel_engine.infer(
+                            codes=codes[0],
+                            prompt_cond=prompt_condition,
+                            ref_mel=ref_mel,
+                            style=style,
+                            gpt_latent=latent,
+                            T_gen=T_gen,
+                            n_steps=diffusion_steps,
+                            cfg_rate=inference_cfg_rate,
+                            seed=seed,
+                            return_mel=True,
+                        )
+                        s2mel_dt = time.perf_counter() - m_start_time
+
+                        vc_target = torch.from_numpy(mel_np).unsqueeze(0).to(self.device)
+                        m_start_time = time.perf_counter()
+                        wav = self.bigvgan(vc_target).squeeze().unsqueeze(0)
+                        bigvgan_dt = time.perf_counter() - m_start_time
+                        wav = wav.squeeze(1)
+
+                    wav = torch.clamp(32767.0 * wav, -32767.0, 32767.0)
+                    if verbose:
+                        print(f"wav shape: {wav.shape}", "min:", wav.min(), "max:", wav.max())
+                    wav = wav.cpu()
+            else:
+                latent = latent.to(self.device)
+                codes = codes.to(self.device)
+
+                dev_type = self.device.split(":")[0] if isinstance(self.device, str) else self.device.type
+                with self._s2mel_lock, torch.amp.autocast(dev_type, enabled=self.dtype is not None, dtype=self.dtype):
+                    m_start_time = time.perf_counter()
+                    diffusion_steps = int(os.environ.get("S2MEL_STEPS", "25"))
+                    inference_cfg_rate = float(os.environ.get("S2MEL_CFG_RATE", "0.7"))
+                    latent = self.s2mel.models['gpt_layer'](latent)
+                    S_infer = self.semantic_codec.quantizer.vq2emb(codes.unsqueeze(1))
+                    S_infer = S_infer.transpose(1, 2)
+                    S_infer = S_infer + latent
+                    target_lengths = (code_lens * 1.72).long()
+
+                    cond = self.s2mel.models['length_regulator'](S_infer,
+                                                                 ylens=target_lengths,
+                                                                 n_quantizers=3,
+                                                                 f0=None)[0]
+                    cat_condition = torch.cat([prompt_condition, cond], dim=1)
+                    if self._s2mel_bf16:
+                        with torch.amp.autocast(dev_type, dtype=torch.bfloat16):
+                            vc_target = self.s2mel.models['cfm'].inference(
+                                cat_condition,
+                                torch.LongTensor([cat_condition.size(1)]).to(cond.device),
+                                ref_mel, style, None, diffusion_steps,
+                                inference_cfg_rate=inference_cfg_rate,
+                            )
+                        vc_target = vc_target.float()
+                    else:
                         vc_target = self.s2mel.models['cfm'].inference(
                             cat_condition,
                             torch.LongTensor([cat_condition.size(1)]).to(cond.device),
                             ref_mel, style, None, diffusion_steps,
                             inference_cfg_rate=inference_cfg_rate,
                         )
-                    vc_target = vc_target.float()
-                else:
-                    vc_target = self.s2mel.models['cfm'].inference(
-                        cat_condition,
-                        torch.LongTensor([cat_condition.size(1)]).to(cond.device),
-                        ref_mel, style, None, diffusion_steps,
-                        inference_cfg_rate=inference_cfg_rate,
-                    )
-                vc_target = vc_target[:, :, ref_mel.size(-1):]
-                s2mel_dt = time.perf_counter() - m_start_time
+                    vc_target = vc_target[:, :, ref_mel.size(-1):]
+                    s2mel_dt = time.perf_counter() - m_start_time
 
-                m_start_time = time.perf_counter()
-                wav = self.bigvgan(vc_target).squeeze().unsqueeze(0)
-                bigvgan_dt = time.perf_counter() - m_start_time
-                wav = wav.squeeze(1)
+                    m_start_time = time.perf_counter()
+                    if self.cuda_bigvgan_engine is not None:
+                        wav = self.cuda_bigvgan_engine(vc_target).squeeze().unsqueeze(0)
+                    else:
+                        wav = self.bigvgan(vc_target).squeeze().unsqueeze(0)
+                    bigvgan_dt = time.perf_counter() - m_start_time
+                    wav = wav.squeeze(1)
 
-                wav = torch.clamp(32767 * wav, -32767.0, 32767.0)
-                if verbose:
-                    print(f"wav shape: {wav.shape}", "min:", wav.min(), "max:", wav.max())
-                wav = wav.cpu()
+                    wav = torch.clamp(32767 * wav, -32767.0, 32767.0)
+                    if verbose:
+                        print(f"wav shape: {wav.shape}", "min:", wav.min(), "max:", wav.max())
+                    wav = wav.cpu()
 
         return wav, gpt_forward_dt, s2mel_dt, bigvgan_dt
 

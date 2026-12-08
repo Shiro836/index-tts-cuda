@@ -1,6 +1,7 @@
 #pragma once
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <math.h>
 #include <stdint.h>
 #include "gpt_engine.h"
@@ -482,6 +483,265 @@ __global__ void __launch_bounds__(160) gemv_k5120_v7_resid_kernel(
         #pragma unroll
         for (int b = 0; b < B; ++b) {
             float total = s_red[0][b] + s_red[1][b] + s_red[2][b] + s_red[3][b] + s_red[4][b] + bv;
+            half* dst = resid + (size_t)b * D_MODEL + row;
+            *dst = __float2half(total + __half2float(*dst));
+        }
+    }
+}
+
+// ============================================================================
+// 3b. 8-Bit (FP8 E4M3 & Symmetric INT8) -> FP32 Fused Decode GEMV + Prefill Dequant
+//     IS_INT8=false: native sm_89 / sm_120 hardware cvt.rn.f16x2.e4m3x2
+//     IS_INT8=true:  symmetric signed int8_t (7-bit precision, same 1 byte/weight!)
+// ============================================================================
+template <bool IS_INT8>
+__device__ __forceinline__ float2 w8x2_to_float2(uint16_t packed) {
+    if constexpr (IS_INT8) {
+        int8_t b0 = static_cast<int8_t>(packed & 0xffu);
+        int8_t b1 = static_cast<int8_t>((packed >> 8) & 0xffu);
+        return make_float2(static_cast<float>(b0), static_cast<float>(b1));
+    } else {
+        __half2_raw h2r = __nv_cvt_fp8x2_to_halfraw2(packed, __NV_E4M3);
+        half2 h2 = *reinterpret_cast<const half2*>(&h2r);
+        return __half22float2(h2);
+    }
+}
+
+template <bool IS_INT8>
+__device__ __forceinline__ float dot8_w8_fp16(uint2 w, uint4 x) {
+    const half2* xh = reinterpret_cast<const half2*>(&x);
+    float2 wf0 = w8x2_to_float2<IS_INT8>(static_cast<uint16_t>(w.x & 0xffffu));
+    float2 wf1 = w8x2_to_float2<IS_INT8>(static_cast<uint16_t>(w.x >> 16));
+    float2 wf2 = w8x2_to_float2<IS_INT8>(static_cast<uint16_t>(w.y & 0xffffu));
+    float2 wf3 = w8x2_to_float2<IS_INT8>(static_cast<uint16_t>(w.y >> 16));
+    float2 xf0 = __half22float2(xh[0]);
+    float2 xf1 = __half22float2(xh[1]);
+    float2 xf2 = __half22float2(xh[2]);
+    float2 xf3 = __half22float2(xh[3]);
+    float acc = wf0.x * xf0.x;
+    acc = fmaf(wf0.y, xf0.y, acc);
+    acc = fmaf(wf1.x, xf1.x, acc);
+    acc = fmaf(wf1.y, xf1.y, acc);
+    acc = fmaf(wf2.x, xf2.x, acc);
+    acc = fmaf(wf2.y, xf2.y, acc);
+    acc = fmaf(wf3.x, xf3.x, acc);
+    acc = fmaf(wf3.y, xf3.y, acc);
+    return acc;
+}
+
+template <bool IS_INT8>
+__device__ __forceinline__ float dot16_w8_fp16(uint4 w, uint4 x0, uint4 x1) {
+    return dot8_w8_fp16<IS_INT8>(make_uint2(w.x, w.y), x0)
+         + dot8_w8_fp16<IS_INT8>(make_uint2(w.z, w.w), x1);
+}
+
+// Vectorized 8-bit (FP8 E4M3 or INT8) [N, K] * scale[N] -> FP16 [N, K] (K multiple of 8)
+template <bool IS_INT8>
+__global__ void dequant_w8_to_fp16_kernel(
+    const uint8_t* __restrict__ W_q,
+    const float* __restrict__ scale,
+    half* __restrict__ W_fp16,
+    int N,
+    int K
+) {
+    int k8 = K >> 3;
+    size_t total = (size_t)N * k8;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int row = (int)(idx / k8);
+    float sc = __ldg(scale + row);
+    uint2 wv = __ldg(reinterpret_cast<const uint2*>(W_q) + idx);
+
+    float2 wf0 = w8x2_to_float2<IS_INT8>(static_cast<uint16_t>(wv.x & 0xffffu));
+    float2 wf1 = w8x2_to_float2<IS_INT8>(static_cast<uint16_t>(wv.x >> 16));
+    float2 wf2 = w8x2_to_float2<IS_INT8>(static_cast<uint16_t>(wv.y & 0xffffu));
+    float2 wf3 = w8x2_to_float2<IS_INT8>(static_cast<uint16_t>(wv.y >> 16));
+
+    uint4 ov;
+    half2* oh = reinterpret_cast<half2*>(&ov);
+    oh[0] = __floats2half2_rn(wf0.x * sc, wf0.y * sc);
+    oh[1] = __floats2half2_rn(wf1.x * sc, wf1.y * sc);
+    oh[2] = __floats2half2_rn(wf2.x * sc, wf2.y * sc);
+    oh[3] = __floats2half2_rn(wf3.x * sc, wf3.y * sc);
+    reinterpret_cast<uint4*>(W_fp16)[idx] = ov;
+}
+
+// Zero-smem Multi-Vector 8-bit GEMV for K=1280 (c_attn EPILOGUE=4, mlp.c_fc EPILOGUE=2)
+template <int B, int WARPS_PER_BLOCK, int EPILOGUE, bool IS_INT8 = false>
+__global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) gemv_k1280_w8_kernel(
+    const uint8_t* __restrict__ W_q,
+    const float* __restrict__ scale,
+    const half* __restrict__ bias,
+    const half* __restrict__ X,
+    void* __restrict__ out,
+    int N,
+    half* __restrict__ k_cache,
+    half* __restrict__ v_cache,
+    const int* __restrict__ d_kv_pos,
+    int layer_idx,
+    int max_seq_len
+) {
+    constexpr int K_VEC = D_MODEL / 8; // 160 vec8s (uint2 for W8, uint4 for FP16)
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int row = blockIdx.x * WARPS_PER_BLOCK + warp;
+    if (row >= N) return;
+
+    const uint2* w_row = reinterpret_cast<const uint2*>(W_q + (size_t)row * D_MODEL);
+    const uint4* x4    = reinterpret_cast<const uint4*>(X);
+
+    float acc[B];
+    #pragma unroll
+    for (int b = 0; b < B; ++b) acc[b] = 0.0f;
+
+    #pragma unroll
+    for (int iter = 0; iter < 5; ++iter) {
+        int col = lane + iter * 32;
+        uint2 wv = __ldg(w_row + col);
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            uint4 xv = __ldg(x4 + b * K_VEC + col);
+            acc[b] += dot8_w8_fp16<IS_INT8>(wv, xv);
+        }
+    }
+
+    #pragma unroll
+    for (int b = 0; b < B; ++b) {
+        acc[b] = warp_reduce_sum(acc[b]);
+    }
+
+    if (lane == 0) {
+        float sc = __ldg(scale + row);
+        float bv = __half2float(__ldg(bias + row));
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            float val = fmaf(acc[b], sc, bv);
+            if constexpr (EPILOGUE == 2) {
+                reinterpret_cast<half*>(out)[(size_t)b * N + row] = __float2half(gelu_new_f(val));
+            } else if constexpr (EPILOGUE == 4) {
+                if (row < D_MODEL) {
+                    reinterpret_cast<half*>(out)[(size_t)b * D_MODEL + row] = __float2half(val);
+                } else {
+                    int pos = d_kv_pos[b];
+                    if (pos < max_seq_len) {
+                        int rem = row - D_MODEL;
+                        bool is_v = (rem >= D_MODEL);
+                        int off = is_v ? (rem - D_MODEL) : rem;
+                        int h = off >> 6;
+                        int d = off & 63;
+                        size_t kv_idx = ((((size_t)b * GPT_N_LAYERS + layer_idx) * N_HEADS + h) * max_seq_len + pos) * HEAD_DIM + d;
+                        if (is_v) v_cache[kv_idx] = __float2half(val);
+                        else      k_cache[kv_idx] = __float2half(val);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Zero-smem WPB=2 8-bit attn.c_proj (1280x1280, 640 blocks x 64T) + residual
+template <int B, bool IS_INT8 = false>
+__global__ void __launch_bounds__(64) gemv_attn_proj_w8_kernel(
+    const uint8_t* __restrict__ W_q,
+    const float* __restrict__ scale,
+    const half* __restrict__ bias,
+    const half* __restrict__ X,
+    half* __restrict__ resid
+) {
+    constexpr int K_VEC = D_MODEL / 8; // 160
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int row = blockIdx.x * 2 + warp;
+    if (row >= D_MODEL) return;
+
+    const uint2* w_row = reinterpret_cast<const uint2*>(W_q + (size_t)row * D_MODEL);
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+
+    float acc[B];
+    #pragma unroll
+    for (int b = 0; b < B; ++b) acc[b] = 0.0f;
+
+    #pragma unroll
+    for (int it = 0; it < 5; ++it) {
+        int col = lane + it * 32;
+        uint2 wv = __ldg(w_row + col);
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            uint4 xv = __ldg(x4 + b * K_VEC + col);
+            acc[b] += dot8_w8_fp16<IS_INT8>(wv, xv);
+        }
+    }
+
+    #pragma unroll
+    for (int b = 0; b < B; ++b) {
+        acc[b] = warp_reduce_sum(acc[b]);
+    }
+
+    if (lane == 0) {
+        float sc = __ldg(scale + row);
+        float bv = __half2float(__ldg(bias + row));
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            half* dst = resid + (size_t)b * D_MODEL + row;
+            *dst = __float2half(fmaf(acc[b], sc, bv) + __half2float(*dst));
+        }
+    }
+}
+
+// 5-Warp 8-bit mlp.c_proj (K=5120, N=1280, 1280 blocks x 160T) + residual
+template <int B, bool IS_INT8 = false>
+__global__ void __launch_bounds__(160) gemv_k5120_w8_resid_kernel(
+    const uint8_t* __restrict__ W_q,
+    const float* __restrict__ scale,
+    const half* __restrict__ bias,
+    const half* __restrict__ X,
+    half* __restrict__ resid
+) {
+    constexpr int K_VEC8 = D_FF / 8;   // 640 uint4s of FP16
+    int row = blockIdx.x;
+    if (row >= D_MODEL) return;
+
+    int tid = threadIdx.x; // 0..159 (5 warps)
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    const uint4* w_row16 = reinterpret_cast<const uint4*>(W_q + (size_t)row * D_FF);
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+
+    float acc[B];
+    #pragma unroll
+    for (int b = 0; b < B; ++b) acc[b] = 0.0f;
+
+    // 320 uint4s of 8-bit weights (5120 bytes) -> 2 iters of 160 threads
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        int col = tid + it * 160;
+        uint4 wv = __ldg(w_row16 + col);
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            uint4 x0 = __ldg(x4 + b * K_VEC8 + (col << 1));
+            uint4 x1 = __ldg(x4 + b * K_VEC8 + (col << 1) + 1);
+            acc[b] += dot16_w8_fp16<IS_INT8>(wv, x0, x1);
+        }
+    }
+
+    __shared__ float s_red[5][B];
+    #pragma unroll
+    for (int b = 0; b < B; ++b) {
+        float v = warp_reduce_sum(acc[b]);
+        if (lane == 0) s_red[warp][b] = v;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float sc = __ldg(scale + row);
+        float bv = __half2float(__ldg(bias + row));
+        #pragma unroll
+        for (int b = 0; b < B; ++b) {
+            float total = fmaf(s_red[0][b] + s_red[1][b] + s_red[2][b] + s_red[3][b] + s_red[4][b], sc, bv);
             half* dst = resid + (size_t)b * D_MODEL + row;
             *dst = __float2half(total + __half2float(*dst));
         }
