@@ -45,9 +45,11 @@ constexpr float kNormEps      = 1e-5f;
 constexpr float kFinalNormEps = 1e-6f;
 constexpr float kRopeBase     = 10000.0f;
 constexpr float kMelCodeRatio = 1.72f;
+constexpr int   kMaxRopeFrames = 16384;
 
 static constexpr int kBuckets[] = {
-    128, 256, 384, 512, 640, 768, 832, 960, 1088, 1280, 1536, 1792, 2048, 2304, 2560, 3072, 4096
+    128, 256, 384, 512, 640, 768, 832, 960, 1088, 1280, 1536, 1792, 2048,
+    2304, 2560, 3072, 4096, 4608, 5120, 6144, 8192
 };
 static constexpr int kNumBuckets = sizeof(kBuckets) / sizeof(kBuckets[0]);
 
@@ -1172,11 +1174,81 @@ static int run_dit_euler_loop(
 /* =========================================================================
  * Public C ABI Implementation
  * ========================================================================= */
+static int partition_scratch(S2MelEngine* eng, int max_total_frames) {
+    SubArena& sa = eng->arena.scratch;
+    sa.reset();
+    size_t T  = static_cast<size_t>(max_total_frames);
+    size_t BT = static_cast<size_t>(eng->B_max) * T;
+
+    eng->d_valid_len     = sa.alloc<int>(2);
+    eng->d_prompt_len    = eng->d_valid_len ? (eng->d_valid_len + 1) : nullptr;
+    eng->d_cfg_rate      = sa.alloc<float>(1);
+    eng->d_t_schedule    = sa.alloc<float>(kMaxSteps);
+    eng->d_gn_mean       = sa.alloc<float>(4);
+    eng->d_gn_inv_std    = sa.alloc<float>(4);
+    eng->d_codes         = sa.alloc<int32_t>(T);
+    eng->d_style_f32     = sa.alloc<float>(kStyleDim);
+    eng->d_style_bf16    = sa.alloc<__nv_bfloat16>(kStyleDim);
+    eng->d_style_proj    = sa.alloc<__nv_bfloat16>(kD);
+    eng->d_uncond_vec    = sa.alloc<__nv_bfloat16>(kD);
+    eng->d_staging_f32   = sa.alloc<float>(T * kInCh);
+
+    eng->d_x_f32         = sa.alloc<float>(T * kInCh);
+    eng->d_x_bf16        = sa.alloc<__nv_bfloat16>(T * kInCh);
+    eng->d_const_in_proj = sa.alloc<__nv_bfloat16>(BT * kD);
+    eng->d_v_out         = sa.alloc<__nv_bfloat16>(BT * kInCh);
+    eng->d_mel_out_f32   = sa.alloc<float>(T * kInCh);
+
+    eng->d_sin_all       = sa.alloc<__nv_bfloat16>(static_cast<size_t>(kMaxSteps) * kTimeFreqDim);
+    eng->d_t_tmp         = sa.alloc<__nv_bfloat16>(static_cast<size_t>(kMaxSteps) * kD);
+    eng->d_t1_all        = sa.alloc<__nv_bfloat16>(static_cast<size_t>(kMaxSteps) * kD);
+    eng->d_t2_all        = sa.alloc<__nv_bfloat16>(static_cast<size_t>(kMaxSteps) * kWnDim);
+    eng->d_wn_g_all      = sa.alloc<__nv_bfloat16>(static_cast<size_t>(kMaxSteps) * kWnCondOut);
+    eng->d_final_ss_all  = sa.alloc<__nv_bfloat16>(static_cast<size_t>(kMaxSteps) * (2 * kWnDim));
+    eng->d_adaln_all     = sa.alloc<__nv_bfloat16>(static_cast<size_t>(kNumAdaLN) * kMaxSteps * (2 * kD));
+
+    eng->d_h             = sa.alloc<__nv_bfloat16>(BT * kD);
+    eng->d_h_norm        = sa.alloc<__nv_bfloat16>(BT * kD);
+    eng->d_attn_y        = sa.alloc<__nv_bfloat16>(BT * kD);
+    eng->d_qkv           = sa.alloc<__nv_bfloat16>(BT * kFfnDim);
+    eng->d_ff3           = sa.alloc<__nv_bfloat16>(BT * kFfnDim);
+    eng->d_skips_blob    = sa.alloc<__nv_bfloat16>(static_cast<size_t>(kHalfDepth) * BT * kD);
+
+    return eng->d_skips_blob ? S2MEL_OK : S2MEL_ERR_OOM_ARENA;
+}
+
+static int ensure_scratch_capacity(S2MelEngine* eng, int needed_frames) {
+    if (needed_frames <= eng->max_total_frames) return S2MEL_OK;
+    if (needed_frames > kMaxRopeFrames) {
+        set_error(eng, "Requested frames exceed absolute limit (16384)");
+        return S2MEL_ERR_INVALID_ARG;
+    }
+    int new_max = ((needed_frames + 511) / 512) * 512;
+    if (new_max > kMaxRopeFrames) new_max = kMaxRopeFrames;
+
+    cudaStreamSynchronize(eng->stream);
+    invalidate_graphs(eng);
+    size_t new_s_bytes = calc_scratch_bytes(new_max, eng->B_max);
+    cudaError_t err = eng->arena.reallocate_scratch(new_s_bytes);
+    if (err != cudaSuccess) {
+        set_error(eng, "Auto-grow scratch cudaMalloc failed");
+        return S2MEL_ERR_OOM_ARENA;
+    }
+    if (partition_scratch(eng, new_max) != S2MEL_OK) {
+        set_error(eng, "Auto-grow scratch partition failed");
+        return S2MEL_ERR_OOM_ARENA;
+    }
+    eng->max_total_frames = new_max;
+    std::fprintf(stderr, "[s2mel_engine] Auto-grew scratch arena to max_total_frames=%d (total=%.1f MiB)\n",
+                 new_max, static_cast<double>(eng->arena.total_bytes) / (1024.0 * 1024.0));
+    return S2MEL_OK;
+}
+
 extern "C" {
 
 __attribute__((visibility("default")))
 S2MelEngine* s2mel_engine_create(int max_total_frames, int has_gpt_layer, int enable_cfg) {
-    if (max_total_frames <= 0 || max_total_frames > 16384) {
+    if (max_total_frames <= 0 || max_total_frames > kMaxRopeFrames) {
         std::fprintf(stderr, "[s2mel_engine] Invalid max_total_frames=%d\n", max_total_frames);
         return nullptr;
     }
@@ -1200,7 +1272,7 @@ S2MelEngine* s2mel_engine_create(int max_total_frames, int has_gpt_layer, int en
     }
     cublasSetStream(eng->cublas, eng->stream);
 
-    size_t w_bytes = calc_weight_bytes(max_total_frames, eng->has_gpt_layer);
+    size_t w_bytes = calc_weight_bytes(kMaxRopeFrames, eng->has_gpt_layer);
     size_t s_bytes = calc_scratch_bytes(max_total_frames, eng->B_max);
     cudaError_t err = eng->arena.allocate(w_bytes, s_bytes, kCublasWorkspaceBytes);
     if (err != cudaSuccess) {
@@ -1213,22 +1285,22 @@ S2MelEngine* s2mel_engine_create(int max_total_frames, int has_gpt_layer, int en
     }
     cublasSetWorkspace(eng->cublas, eng->arena.cublas_workspace, eng->arena.cublas_ws_bytes);
 
-    /* ---- Partition Weight Arena ---- */
+    /* ---- Partition Weight Arena (precompute RoPE up to kMaxRopeFrames=16384 for zero-cost auto-grow) ---- */
     SubArena& wa = eng->arena.weights;
     int rope_half = kHeadDim / 2;
-    eng->rope_cos   = wa.alloc<float>(static_cast<size_t>(max_total_frames) * rope_half);
-    eng->rope_sin   = wa.alloc<float>(static_cast<size_t>(max_total_frames) * rope_half);
+    eng->rope_cos   = wa.alloc<float>(static_cast<size_t>(kMaxRopeFrames) * rope_half);
+    eng->rope_sin   = wa.alloc<float>(static_cast<size_t>(kMaxRopeFrames) * rope_half);
     eng->time_freqs = wa.alloc<float>(kTimeFreqDim / 2);
 
     /* Precompute FP32 RoPE cos/sin & TimestepEmbedder freqs */
     {
-        std::vector<float> h_cos(static_cast<size_t>(max_total_frames) * rope_half);
-        std::vector<float> h_sin(static_cast<size_t>(max_total_frames) * rope_half);
+        std::vector<float> h_cos(static_cast<size_t>(kMaxRopeFrames) * rope_half);
+        std::vector<float> h_sin(static_cast<size_t>(kMaxRopeFrames) * rope_half);
         std::vector<float> inv_freq(rope_half);
         for (int i = 0; i < rope_half; ++i) {
             inv_freq[i] = 1.0f / powf(kRopeBase, static_cast<float>(2 * i) / static_cast<float>(kHeadDim));
         }
-        for (int t = 0; t < max_total_frames; ++t) {
+        for (int t = 0; t < kMaxRopeFrames; ++t) {
             for (int i = 0; i < rope_half; ++i) {
                 float ang = static_cast<float>(t) * inv_freq[i];
                 h_cos[static_cast<size_t>(t) * rope_half + i] = cosf(ang);
@@ -1332,46 +1404,8 @@ S2MelEngine* s2mel_engine_create(int max_total_frames, int has_gpt_layer, int en
         wl.res_skip_b = wa.alloc<__nv_bfloat16>(wl.res_skip_out);
     }
 
-    /* ---- Partition Scratch Arena (Fixed addresses for CUDA Graphs!) ---- */
-    SubArena& sa = eng->arena.scratch;
-    size_t T  = static_cast<size_t>(max_total_frames);
-    size_t BT = static_cast<size_t>(eng->B_max) * T;
-
-    eng->d_valid_len     = sa.alloc<int>(2);
-    eng->d_prompt_len    = eng->d_valid_len ? (eng->d_valid_len + 1) : nullptr;
-    eng->d_cfg_rate      = sa.alloc<float>(1);
-    eng->d_t_schedule    = sa.alloc<float>(kMaxSteps);
-    eng->d_gn_mean       = sa.alloc<float>(4);
-    eng->d_gn_inv_std    = sa.alloc<float>(4);
-    eng->d_codes         = sa.alloc<int32_t>(T);
-    eng->d_style_f32     = sa.alloc<float>(kStyleDim);
-    eng->d_style_bf16    = sa.alloc<__nv_bfloat16>(kStyleDim);
-    eng->d_style_proj    = sa.alloc<__nv_bfloat16>(kD);
-    eng->d_uncond_vec    = sa.alloc<__nv_bfloat16>(kD);
-    eng->d_staging_f32   = sa.alloc<float>(T * kInCh);
-
-    eng->d_x_f32         = sa.alloc<float>(T * kInCh);
-    eng->d_x_bf16        = sa.alloc<__nv_bfloat16>(T * kInCh);
-    eng->d_const_in_proj = sa.alloc<__nv_bfloat16>(BT * kD);
-    eng->d_v_out         = sa.alloc<__nv_bfloat16>(BT * kInCh);
-    eng->d_mel_out_f32   = sa.alloc<float>(T * kInCh);
-
-    eng->d_sin_all       = sa.alloc<__nv_bfloat16>(static_cast<size_t>(kMaxSteps) * kTimeFreqDim);
-    eng->d_t_tmp         = sa.alloc<__nv_bfloat16>(static_cast<size_t>(kMaxSteps) * kD);
-    eng->d_t1_all        = sa.alloc<__nv_bfloat16>(static_cast<size_t>(kMaxSteps) * kD);
-    eng->d_t2_all        = sa.alloc<__nv_bfloat16>(static_cast<size_t>(kMaxSteps) * kWnDim);
-    eng->d_wn_g_all      = sa.alloc<__nv_bfloat16>(static_cast<size_t>(kMaxSteps) * kWnCondOut);
-    eng->d_final_ss_all  = sa.alloc<__nv_bfloat16>(static_cast<size_t>(kMaxSteps) * (2 * kWnDim));
-    eng->d_adaln_all     = sa.alloc<__nv_bfloat16>(static_cast<size_t>(kNumAdaLN) * kMaxSteps * (2 * kD));
-
-    eng->d_h             = sa.alloc<__nv_bfloat16>(BT * kD);
-    eng->d_h_norm        = sa.alloc<__nv_bfloat16>(BT * kD);
-    eng->d_attn_y        = sa.alloc<__nv_bfloat16>(BT * kD);
-    eng->d_qkv           = sa.alloc<__nv_bfloat16>(BT * kFfnDim);
-    eng->d_ff3           = sa.alloc<__nv_bfloat16>(BT * kFfnDim);
-    eng->d_skips_blob    = sa.alloc<__nv_bfloat16>(static_cast<size_t>(kHalfDepth) * BT * kD);
-
-    if (!eng->wn_layers[kWnLayers - 1].res_skip_b || !eng->d_skips_blob) {
+    /* ---- Partition Scratch Arena (Fixed addresses for CUDA Graphs; grows cleanly if exceeded) ---- */
+    if (!eng->wn_layers[kWnLayers - 1].res_skip_b || partition_scratch(eng, max_total_frames) != S2MEL_OK) {
         std::fprintf(stderr, "[s2mel_engine] Arena sub-allocation failed\n");
         s2mel_engine_destroy(eng);
         return nullptr;
@@ -1698,9 +1732,13 @@ int s2mel_engine_compute_prompt_cond(
         set_error(eng, "LengthRegulator weights not loaded");
         return S2MEL_ERR_NOT_INITIALIZED;
     }
-    if (T_ref <= 0 || T_ref > eng->max_total_frames || T_prompt <= 0 || T_prompt > eng->max_total_frames) {
-        set_error(eng, "Invalid T_ref or T_prompt (exceeds max_total_frames)");
+    if (T_ref <= 0 || T_prompt <= 0) {
+        set_error(eng, "Invalid T_ref or T_prompt");
         return S2MEL_ERR_INVALID_ARG;
+    }
+    {
+        int grow_rc = ensure_scratch_capacity(eng, std::max(T_ref, T_prompt));
+        if (grow_rc != S2MEL_OK) return grow_rc;
     }
 
     cudaStream_t st = eng->stream;
@@ -1754,9 +1792,13 @@ int s2mel_engine_compute_prompt_cond_from_codes(
         set_error(eng, "FVQ/LengthRegulator weights not loaded");
         return S2MEL_ERR_NOT_INITIALIZED;
     }
-    if (T_ref <= 0 || T_ref > eng->max_total_frames || T_prompt <= 0 || T_prompt > eng->max_total_frames) {
-        set_error(eng, "Invalid T_ref or T_prompt (exceeds max_total_frames)");
+    if (T_ref <= 0 || T_prompt <= 0) {
+        set_error(eng, "Invalid T_ref or T_prompt");
         return S2MEL_ERR_INVALID_ARG;
+    }
+    {
+        int grow_rc = ensure_scratch_capacity(eng, std::max(T_ref, T_prompt));
+        if (grow_rc != S2MEL_OK) return grow_rc;
     }
 
     cudaStream_t st = eng->stream;
@@ -1849,7 +1891,7 @@ int s2mel_engine_infer(
         set_error(eng, "cfg_rate > 0 requested but engine was created with enable_cfg=0");
         return S2MEL_ERR_INVALID_ARG;
     }
-    if (T_codes <= 0 || T_codes > eng->max_total_frames || T_prompt <= 0) {
+    if (T_codes <= 0 || T_prompt <= 0) {
         set_error(eng, "Invalid T_codes or T_prompt");
         return S2MEL_ERR_INVALID_ARG;
     }
@@ -1861,9 +1903,10 @@ int s2mel_engine_infer(
         T_gen = std::max(1, static_cast<int>(static_cast<float>(T_codes) * kMelCodeRatio));
     }
     int T_tot = T_prompt + T_gen;
-    if (T_tot > eng->max_total_frames) {
-        set_error(eng, "T_prompt + T_gen exceeds max_total_frames");
-        return S2MEL_ERR_INVALID_ARG;
+    {
+        int needed = std::max(T_codes, T_tot);
+        int grow_rc = ensure_scratch_capacity(eng, needed);
+        if (grow_rc != S2MEL_OK) return grow_rc;
     }
 
     int T_b = eng->enable_cuda_graphs ? pick_bucket(T_tot, eng->max_total_frames) : T_tot;

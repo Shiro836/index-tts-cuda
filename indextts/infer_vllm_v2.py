@@ -784,7 +784,7 @@ class IndexTTS2:
         self._s2mel_bf16 = False
         if self.s2mel_engine_mode == "cuda":
             from indextts.s2mel.cuda_s2mel_engine import CudaS2MelEngine
-            s2mel_max_frames = int(os.environ.get("S2MEL_CUDA_MAX_FRAMES", "4096"))
+            s2mel_max_frames = int(os.environ.get("S2MEL_CUDA_MAX_FRAMES", "6144"))
             use_graphs = os.environ.get("S2MEL_CUDA_GRAPHS", "1").strip().lower() not in ("0", "false", "off")
             if self.s2mel_mode == "warm4nfe":
                 warm_ckpt = os.environ.get("S2MEL_WARM_CKPT", "").strip()

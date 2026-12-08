@@ -60,9 +60,12 @@ struct SubArena {
     }
 };
 
-/* Single cudaMalloc slab partitioned into weights, runtime scratch, and cuBLAS workspace. */
+/* Dual-slab arena: static weights+cuBLAS slab + independently growable runtime scratch slab. */
 struct StaticS2MelArena {
-    uint8_t* slab = nullptr;
+    uint8_t* slab = nullptr;          /* weights + cuBLAS workspace */
+    uint8_t* scratch_slab = nullptr;  /* runtime scratch (reallocated cleanly on auto-grow) */
+    size_t weights_alloc_bytes = 0;
+    size_t scratch_alloc_bytes = 0;
     size_t total_bytes = 0;
 
     SubArena weights;
@@ -81,42 +84,78 @@ struct StaticS2MelArena {
         size_t s_sz = align_up(scratch_bytes);
         size_t b_sz = align_up(ws_bytes);
 
-        size_t tot = w_sz + s_sz + b_sz;
-        if (tot == 0) tot = kArenaAlign;
+        size_t wb_tot = w_sz + b_sz;
+        if (wb_tot == 0) wb_tot = kArenaAlign;
+        if (s_sz == 0) s_sz = kArenaAlign;
 
-        cudaError_t err = cudaMalloc(&slab, tot);
+        cudaError_t err = cudaMalloc(&slab, wb_tot);
         if (err != cudaSuccess) {
-            slab = nullptr;
-            total_bytes = 0;
+            release();
             return err;
         }
-        err = cudaMemset(slab, 0, tot);
+        err = cudaMemset(slab, 0, wb_tot);
         if (err != cudaSuccess) {
-            cudaFree(slab);
-            slab = nullptr;
-            total_bytes = 0;
+            release();
             return err;
         }
 
-        total_bytes = tot;
-        uint8_t* cur = slab;
+        err = cudaMalloc(&scratch_slab, s_sz);
+        if (err != cudaSuccess) {
+            release();
+            return err;
+        }
+        err = cudaMemset(scratch_slab, 0, s_sz);
+        if (err != cudaSuccess) {
+            release();
+            return err;
+        }
 
-        weights.init(cur, w_sz, "s2mel_weights");
-        cur += w_sz;
+        weights_alloc_bytes = wb_tot;
+        scratch_alloc_bytes = s_sz;
+        total_bytes = wb_tot + s_sz;
 
-        scratch.init(cur, s_sz, "s2mel_scratch");
-        cur += s_sz;
-
-        cublas_workspace = static_cast<void*>(cur);
+        weights.init(slab, w_sz, "s2mel_weights");
+        cublas_workspace = static_cast<void*>(slab + w_sz);
         cublas_ws_bytes = b_sz;
+        scratch.init(scratch_slab, s_sz, "s2mel_scratch");
+        return cudaSuccess;
+    }
+
+    cudaError_t reallocate_scratch(size_t new_scratch_bytes) {
+        size_t s_sz = align_up(new_scratch_bytes);
+        if (s_sz == 0) s_sz = kArenaAlign;
+
+        uint8_t* new_ptr = nullptr;
+        cudaError_t err = cudaMalloc(&new_ptr, s_sz);
+        if (err != cudaSuccess) {
+            return err;
+        }
+        err = cudaMemset(new_ptr, 0, s_sz);
+        if (err != cudaSuccess) {
+            cudaFree(new_ptr);
+            return err;
+        }
+        if (scratch_slab != nullptr) {
+            cudaFree(scratch_slab);
+        }
+        scratch_slab = new_ptr;
+        scratch_alloc_bytes = s_sz;
+        total_bytes = weights_alloc_bytes + scratch_alloc_bytes;
+        scratch.init(scratch_slab, s_sz, "s2mel_scratch");
         return cudaSuccess;
     }
 
     void release() {
+        if (scratch_slab != nullptr) {
+            cudaFree(scratch_slab);
+            scratch_slab = nullptr;
+        }
         if (slab != nullptr) {
             cudaFree(slab);
             slab = nullptr;
         }
+        weights_alloc_bytes = 0;
+        scratch_alloc_bytes = 0;
         total_bytes = 0;
         weights = SubArena{};
         scratch = SubArena{};

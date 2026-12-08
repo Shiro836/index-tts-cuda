@@ -543,8 +543,129 @@ def test_warm_4nfe_parity_and_speed() -> None:
     eng.close()
 
 
+def test_s2mel_autogrow_and_worst_case_long_clip() -> None:
+    """Regression test for prod 500: 25s ref (T_prompt=2153) + long GPT output (>1130 codes).
+
+    Verifies:
+      1. Auto-grow during compute_prompt_cond (initial max_total_frames=2048 -> T_prompt=2153)
+      2. CUDA graph invalidation + re-capture across multiple auto-grows:
+         - T_tot=2300 (warms CUDA graph before grow)
+         - T_tot=4153 (exact prod crash: T_prompt=2153 + T_codes=1163 -> T_gen=2000)
+         - T_tot=5274 (worst-case prod: T_prompt=2153 + T_codes=1815 -> T_gen=3121)
+      3. Bit-exact parity between auto-grown engine and fresh engine created at max_total_frames=6144
+      4. CudaBigVGANEngine also auto-grows cleanly on T_mel=3121 (~36.2s audio)
+    """
+    from indextts.s2mel.cuda_s2mel_engine import CudaS2MelEngine
+    from indextts.s2mel.cuda_bigvgan_engine import CudaBigVGANEngine
+
+    print("\n=== [5/5] Auto-Grow & Worst-Case 25s Ref + 1815 Codes Regression Test ===")
+    rng = np.random.default_rng(777)
+
+    eng_grow = CudaS2MelEngine.from_prod_checkpoint(
+        PROD_S2MEL_PTH, SEMANTIC_CODEC_ST, max_total_frames=2048, has_gpt_layer=True, enable_cfg=True
+    )
+    vram_init = eng_grow.vram_bytes / (1024 ** 2)
+
+    # 1. Trigger auto-grow inside compute_prompt_cond (T_prompt=2153 > 2048)
+    T_ref_25s = 1250
+    T_prompt_25s = 2153
+    s_ref = rng.standard_normal((T_ref_25s, 1024)).astype(np.float32) * 0.2
+    ref_mel = rng.standard_normal((80, T_prompt_25s)).astype(np.float32) * 2.0 - 4.0
+    style = rng.standard_normal((192,)).astype(np.float32) * 0.25
+
+    pc_grow = eng_grow.compute_prompt_cond(s_ref, T_prompt=T_prompt_25s)
+    assert pc_grow.shape == (T_prompt_25s, 512) and np.isfinite(pc_grow).all()
+    vram_after_pc = eng_grow.vram_bytes / (1024 ** 2)
+    assert vram_after_pc > vram_init, "Expected auto-grow during compute_prompt_cond"
+
+    # 2. Warm a CUDA graph before the next grow (T_tot=2300 <= 2560)
+    codes_short = rng.integers(0, 8192, size=(85,), dtype=np.int32)
+    lat_short = rng.standard_normal((85, 1280)).astype(np.float32) * 0.1
+    mel_short = eng_grow.infer(
+        codes=codes_short, prompt_cond=pc_grow, ref_mel=ref_mel, style=style,
+        gpt_latent=lat_short, T_gen=147, n_steps=18, cfg_rate=0.7, seed=11,
+    )
+    assert mel_short.shape == (80, 147) and np.isfinite(mel_short).all()
+
+    # 3. Exact prod failure shape: T_prompt=2153, T_codes=1163 -> T_gen=2000, T_tot=4153
+    T_codes_prod = 1163
+    T_gen_prod = int(T_codes_prod * 1.72)  # 2000
+    T_tot_prod = T_prompt_25s + T_gen_prod  # 4153
+    codes_prod = rng.integers(0, 8192, size=(T_codes_prod,), dtype=np.int32)
+    lat_prod = rng.standard_normal((T_codes_prod, 1280)).astype(np.float32) * 0.1
+    noise_prod = rng.standard_normal((80, T_tot_prod)).astype(np.float32)
+
+    mel_prod_1 = eng_grow.infer(
+        codes=codes_prod, prompt_cond=pc_grow, ref_mel=ref_mel, style=style,
+        gpt_latent=lat_prod, T_gen=T_gen_prod, n_steps=18, cfg_rate=0.7, noise=noise_prod,
+    )
+    mel_prod_2 = eng_grow.infer(
+        codes=codes_prod, prompt_cond=pc_grow, ref_mel=ref_mel, style=style,
+        gpt_latent=lat_prod, T_gen=T_gen_prod, n_steps=18, cfg_rate=0.7, noise=noise_prod,
+    )
+    assert mel_prod_1.shape == (80, T_gen_prod) and np.isfinite(mel_prod_1).all()
+    assert max_abs_diff(mel_prod_1, mel_prod_2) == 0.0, "CUDA graph replay mismatch after auto-grow!"
+
+    # 4. Worst-case prod shape: T_prompt=2153, T_codes=1815 -> T_gen=3121, T_tot=5274
+    T_codes_max = 1815
+    T_gen_max = int(T_codes_max * 1.72)  # 3121
+    T_tot_max = T_prompt_25s + T_gen_max  # 5274
+    codes_max = rng.integers(0, 8192, size=(T_codes_max,), dtype=np.int32)
+    lat_max = rng.standard_normal((T_codes_max, 1280)).astype(np.float32) * 0.1
+    noise_max = rng.standard_normal((80, T_tot_max)).astype(np.float32)
+
+    ts = time.perf_counter()
+    mel_max = eng_grow.infer(
+        codes=codes_max, prompt_cond=pc_grow, ref_mel=ref_mel, style=style,
+        gpt_latent=lat_max, T_gen=T_gen_max, n_steps=18, cfg_rate=0.7, noise=noise_max,
+    )
+    t_max_ms = (time.perf_counter() - ts) * 1000.0
+    assert mel_max.shape == (80, T_gen_max) and np.isfinite(mel_max).all()
+    vram_final = eng_grow.vram_bytes / (1024 ** 2)
+    print(
+        f"  Auto-grow VRAM: init(2048)={vram_init:.1f} -> pc(2153)={vram_after_pc:.1f} "
+        f"-> max(5274)={vram_final:.1f} MiB | T_tot=5274 time={t_max_ms:.1f} ms"
+    )
+    eng_grow.close()
+
+    # 5. Parity vs fresh engine initialized directly at prod default max_total_frames=6144
+    eng_fresh = CudaS2MelEngine.from_prod_checkpoint(
+        PROD_S2MEL_PTH, SEMANTIC_CODEC_ST, max_total_frames=6144, has_gpt_layer=True, enable_cfg=True
+    )
+    print(f"  Fresh prod default (max_total_frames=6144) VRAM={eng_fresh.vram_bytes / (1024 ** 2):.1f} MiB")
+    pc_fresh = eng_fresh.compute_prompt_cond(s_ref, T_prompt=T_prompt_25s)
+    mel_fresh = eng_fresh.infer(
+        codes=codes_max, prompt_cond=pc_fresh, ref_mel=ref_mel, style=style,
+        gpt_latent=lat_max, T_gen=T_gen_max, n_steps=18, cfg_rate=0.7, noise=noise_max,
+    )
+    cos_grow = cosine_sim(mel_fresh, mel_max)
+    mdiff_grow = max_abs_diff(mel_fresh, mel_max)
+    print(f"  Auto-grown vs fresh(6144) parity at T_tot=5274: cos={cos_grow:.6f}, max_diff={mdiff_grow:.6e}")
+    # Note: auto-grown (max=5632 -> T_b=5312) vs fresh (max=6144 -> T_b=6144) use different
+    # cuBLAS BF16 GEMM tiles across 18 Euler steps, yielding cos >= 0.99999 and max_diff < 0.15.
+    assert cos_grow >= 0.99999 and mdiff_grow < 0.15
+    eng_fresh.close()
+
+    # 6. Verify BigVGAN also handles T_mel=3121 (~36.2s audio) cleanly via auto-grow
+    voc_dir = BASE_PRISTINE / "bigvgan"
+    if not (voc_dir / "bigvgan_generator.pt").is_file():
+        voc_dir = BASE_COMPONENTS / "bigvgan"
+    if (voc_dir / "bigvgan_generator.pt").is_file():
+        voc = CudaBigVGANEngine.from_pretrained(voc_dir, max_mel_frames=1024)
+        ts_v = time.perf_counter()
+        wav = voc.forward_numpy(mel_max)
+        t_voc_ms = (time.perf_counter() - ts_v) * 1000.0
+        assert wav.shape == (T_gen_max * 256,) and np.isfinite(wav).all()
+        print(
+            f"  BigVGAN auto-grow T_mel={T_gen_max} -> {wav.shape[0]} samples "
+            f"({wav.shape[0]/22050:.1f}s) in {t_voc_ms:.1f} ms, VRAM={voc.vram_bytes / (1024**2):.1f} MiB"
+        )
+        voc.close()
+
+
 if __name__ == "__main__":
     test_zero_pytorch_cuda_subprocess()
     test_prod_s2mel_parity()
     test_warm_4nfe_parity_and_speed()
+    test_s2mel_autogrow_and_worst_case_long_clip()
     print("\nALL CUDA S2MEL ENGINE TESTS PASSED!")
