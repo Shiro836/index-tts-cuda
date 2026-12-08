@@ -397,6 +397,12 @@ class IndexTTS2:
         if self.vocoder_engine_mode not in ("torch", "cuda"):
             raise ValueError(f"Unsupported VOCODER_ENGINE={self.vocoder_engine_mode!r}; expected 'torch' or 'cuda'")
 
+        self.w2v_engine_mode = os.environ.get(
+            "W2V_ENGINE", "cuda" if _full_cuda_env else "torch"
+        ).strip().lower()
+        if self.w2v_engine_mode not in ("torch", "cpu", "cuda"):
+            raise ValueError(f"Unsupported W2V_ENGINE={self.w2v_engine_mode!r}; expected 'torch', 'cpu', or 'cuda'")
+
         self.cpu_offload_enabled = os.environ.get(
             "CPU_OFFLOAD", "1" if _full_cuda_env else "0"
         ).strip().lower() in ("1", "true", "yes", "on")
@@ -516,6 +522,7 @@ class IndexTTS2:
         self.cuda_gpt_engine = None
         self.cuda_s2mel_engine = None
         self.cuda_bigvgan_engine = None
+        self.cuda_w2v_engine = None
 
         self.single_engine_lora = bool(single_engine_lora)
         self.lora_peft_dir = lora_peft_dir
@@ -669,29 +676,47 @@ class IndexTTS2:
             # "facebook/w2v-bert-2.0"
             os.path.join(self.model_dir, "w2v-bert-2.0")
         )
-        self.semantic_model, self.semantic_mean, self.semantic_std = build_semantic_model(
-            os.path.join(self.model_dir, self.cfg.w2v_stat),
-            os.path.join(self.model_dir, "w2v-bert-2.0")
-        )
-        if self.cpu_offload_enabled or self.no_torch_cuda:
-            from indextts.utils.cpu_offload import truncate_w2v_bert_17l
-            self.ref_device = "cpu"
-            self.semantic_model = truncate_w2v_bert_17l(
-                self.semantic_model, use_int8=self.cpu_offload_int8
+        if self.w2v_engine_mode == "cuda":
+            from indextts.s2mel.cuda_w2v_engine import CudaW2vBertEngine
+            w2v_max_frames = int(os.environ.get("W2V_CUDA_MAX_FRAMES", "2048"))
+            self.cuda_w2v_engine = CudaW2vBertEngine.from_pretrained(
+                os.path.join(self.model_dir, "w2v-bert-2.0"),
+                stats_pt_path=os.path.join(self.model_dir, self.cfg.w2v_stat),
+                num_layers=17,
+                max_frames=w2v_max_frames,
             )
-            self.semantic_mean = self.semantic_mean.to("cpu", dtype=torch.float32)
-            self.semantic_std = self.semantic_std.to("cpu", dtype=torch.float32)
+            self.semantic_model = None
+            self.semantic_mean = None
+            self.semantic_std = None
+            self.ref_device = "cpu" if (self.cpu_offload_enabled or self.no_torch_cuda) else (ref_device or self.device)
             logger.info(
-                f">> semantic_model offloaded to CPU (17L truncated, int8={self.cpu_offload_int8}, 0 MiB VRAM)"
+                f">> CudaW2vBertEngine ready (17L G128-INT8, zero PyTorch CUDA, "
+                f"VRAM={self.cuda_w2v_engine.vram_bytes / (1024*1024):.1f} MiB)"
             )
         else:
-            self.ref_device = ref_device or self.device
-            self.semantic_model = self.semantic_model.to(self.ref_device)
-            if self.is_fp16:
-                _half_with_fp32_layernorm(self.semantic_model)
-            self.semantic_model.eval()
-            self.semantic_mean = self.semantic_mean.to(self.ref_device)
-            self.semantic_std = self.semantic_std.to(self.ref_device)
+            self.semantic_model, self.semantic_mean, self.semantic_std = build_semantic_model(
+                os.path.join(self.model_dir, self.cfg.w2v_stat),
+                os.path.join(self.model_dir, "w2v-bert-2.0")
+            )
+            if self.w2v_engine_mode == "cpu" or self.cpu_offload_enabled or self.no_torch_cuda:
+                from indextts.utils.cpu_offload import truncate_w2v_bert_17l
+                self.ref_device = "cpu"
+                self.semantic_model = truncate_w2v_bert_17l(
+                    self.semantic_model, use_int8=self.cpu_offload_int8
+                )
+                self.semantic_mean = self.semantic_mean.to("cpu", dtype=torch.float32)
+                self.semantic_std = self.semantic_std.to("cpu", dtype=torch.float32)
+                logger.info(
+                    f">> semantic_model offloaded to CPU (17L truncated, int8={self.cpu_offload_int8}, 0 MiB VRAM)"
+                )
+            else:
+                self.ref_device = ref_device or self.device
+                self.semantic_model = self.semantic_model.to(self.ref_device)
+                if self.is_fp16:
+                    _half_with_fp32_layernorm(self.semantic_model)
+                self.semantic_model.eval()
+                self.semantic_mean = self.semantic_mean.to(self.ref_device)
+                self.semantic_std = self.semantic_std.to(self.ref_device)
 
         semantic_codec = build_semantic_codec(self.cfg.semantic_codec)
         semantic_code_ckpt = os.path.join(self.model_dir, "semantic_codec/model.safetensors")
@@ -931,6 +956,7 @@ class IndexTTS2:
         gpt_vram_mib = round(self.cuda_gpt_engine.vram_bytes / (1024 * 1024), 1) if self.cuda_gpt_engine is not None else 0.0
         s2mel_vram_mib = round(self.cuda_s2mel_engine.vram_bytes / (1024 * 1024), 1) if self.cuda_s2mel_engine is not None else 0.0
         vocoder_vram_mib = round(self.cuda_bigvgan_engine.vram_bytes / (1024 * 1024), 1) if self.cuda_bigvgan_engine is not None else 0.0
+        w2v_vram_mib = round(self.cuda_w2v_engine.vram_bytes / (1024 * 1024), 1) if self.cuda_w2v_engine is not None else 0.0
         return {
             "mode": "dual" if self.dual_mode else "single",
             "gpt_engine": self.gpt_engine_mode,
@@ -938,6 +964,7 @@ class IndexTTS2:
             "s2mel_engine": self.s2mel_engine_mode,
             "s2mel_mode": self.s2mel_mode if self.cuda_s2mel_engine is not None else "torch",
             "vocoder_engine": self.vocoder_engine_mode,
+            "w2v_engine": self.w2v_engine_mode,
             "cpu_offload": self.cpu_offload_enabled,
             "full_cuda": self.full_cuda,
             "no_torch_cuda": self.no_torch_cuda,
@@ -945,7 +972,8 @@ class IndexTTS2:
                 "gpt": gpt_vram_mib,
                 "s2mel": s2mel_vram_mib,
                 "vocoder": vocoder_vram_mib,
-                "total_engines": round(gpt_vram_mib + s2mel_vram_mib + vocoder_vram_mib, 1),
+                "w2v": w2v_vram_mib,
+                "total_engines": round(gpt_vram_mib + s2mel_vram_mib + vocoder_vram_mib + w2v_vram_mib, 1),
             },
             "phoneme_guard": self.phoneme_guard is not None,
             "engines": status,
@@ -971,6 +999,12 @@ class IndexTTS2:
                 logger.info(">> shut down CudaBigVGANEngine")
             except Exception:
                 logger.exception(">> failed to shut down CudaBigVGANEngine")
+        if self.cuda_w2v_engine is not None:
+            try:
+                self.cuda_w2v_engine.close()
+                logger.info(">> shut down CudaW2vBertEngine")
+            except Exception:
+                logger.exception(">> failed to shut down CudaW2vBertEngine")
         engines = [(name, view.model.llm) for name, view in self.views.items()]
         if self.qwen_emo is not None:
             engines.append(("qwen_emo", self.qwen_emo.model))
@@ -1007,6 +1041,11 @@ class IndexTTS2:
 
     @torch.no_grad()
     def get_emb(self, input_features, attention_mask):
+        if self.cuda_w2v_engine is not None:
+            feat = self.cuda_w2v_engine.get_emb(input_features, attention_mask)
+            if self.dtype is not None:
+                feat = feat.to(self.dtype)
+            return feat
         vq_emb = self.semantic_model(
             input_features=input_features,
             attention_mask=attention_mask,

@@ -32,7 +32,9 @@ export S2MEL_MODE="${S2MEL_MODE:-cfg}"
 if [[ "$FULL_CUDA" == "1" ]]; then
     export S2MEL_ENGINE="${S2MEL_ENGINE:-cuda}"
     export VOCODER_ENGINE="${VOCODER_ENGINE:-cuda}"
+    export W2V_ENGINE="${W2V_ENGINE:-cuda}"
     export CPU_OFFLOAD="${CPU_OFFLOAD:-1}"
+    export CPU_TUCKER_CONFORMER="${CPU_TUCKER_CONFORMER:-1}"
     export PHONEME_GUARD_DEVICE="${PHONEME_GUARD_DEVICE:-cpu}"
 fi
 

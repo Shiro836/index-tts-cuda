@@ -24,5 +24,7 @@ csrc/s2mel_engine/*.so
 csrc/s2mel_engine/*.o
 csrc/bigvgan_engine/*.so
 csrc/bigvgan_engine/*.o
+csrc/w2v_engine/*.so
+csrc/w2v_engine/*.o
 indextts/s2mel/modules/bigvgan/alias_free_activation/cuda/build/
 *.pyc
