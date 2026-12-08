@@ -403,6 +403,18 @@ class IndexTTS2:
         if self.w2v_engine_mode not in ("torch", "cpu", "cuda"):
             raise ValueError(f"Unsupported W2V_ENGINE={self.w2v_engine_mode!r}; expected 'torch', 'cpu', or 'cuda'")
 
+        self.conformer_engine_mode = os.environ.get(
+            "CONFORMER_ENGINE", "cuda" if _full_cuda_env else "torch"
+        ).strip().lower()
+        if self.conformer_engine_mode not in ("torch", "cpu", "cuda"):
+            raise ValueError(f"Unsupported CONFORMER_ENGINE={self.conformer_engine_mode!r}; expected 'torch', 'cpu', or 'cuda'")
+
+        self.ref_aux_engine_mode = os.environ.get(
+            "REF_AUX_ENGINE", "cuda" if _full_cuda_env else "torch"
+        ).strip().lower()
+        if self.ref_aux_engine_mode not in ("torch", "cpu", "cuda"):
+            raise ValueError(f"Unsupported REF_AUX_ENGINE={self.ref_aux_engine_mode!r}; expected 'torch', 'cpu', or 'cuda'")
+
         self.cpu_offload_enabled = os.environ.get(
             "CPU_OFFLOAD", "1" if _full_cuda_env else "0"
         ).strip().lower() in ("1", "true", "yes", "on")
@@ -523,6 +535,8 @@ class IndexTTS2:
         self.cuda_s2mel_engine = None
         self.cuda_bigvgan_engine = None
         self.cuda_w2v_engine = None
+        self.cuda_conformer_engine = None
+        self.cuda_ref_aux_engine = None
 
         self.single_engine_lora = bool(single_engine_lora)
         self.lora_peft_dir = lora_peft_dir
@@ -608,7 +622,24 @@ class IndexTTS2:
             primary_view.model.gpt = torch.nn.Identity()
             primary_view.model.cuda_engine = self.cuda_gpt_engine
             primary_view.model.cuda_model_id = 1 if self.dual_mode else 0
-        if self.cpu_offload_enabled:
+        if self.conformer_engine_mode == "cuda":
+            from indextts.gpt.cuda_conformer_engine import CudaConformerEngine
+            conf_max_frames = int(os.environ.get("CONFORMER_CUDA_MAX_FRAMES", "2048"))
+            self.cuda_conformer_engine = CudaConformerEngine.from_state_dict(
+                primary_view.model.state_dict(),
+                gpt_cfg=OmegaConf.to_container(self.cfg.gpt, resolve=True),
+                max_frames=conf_max_frames,
+            )
+            # Free ~1.3 GB of host RAM: CudaConformerEngine now owns speaker+emotion conditioning on GPU.
+            primary_view.model.conditioning_encoder = torch.nn.Identity()
+            primary_view.model.perceiver_encoder = torch.nn.Identity()
+            primary_view.model.emo_conditioning_encoder = torch.nn.Identity()
+            primary_view.model.emo_perceiver_encoder = torch.nn.Identity()
+            logger.info(
+                f">> CudaConformerEngine ready (6L spk + 4L emo + Perceivers, Tucker-r128 G128-INT8, "
+                f"zero PyTorch CUDA, VRAM={self.cuda_conformer_engine.vram_bytes / (1024*1024):.1f} MiB)"
+            )
+        elif self.cpu_offload_enabled:
             from indextts.utils.cpu_offload import apply_tucker_cond_cpu
             apply_tucker_cond_cpu(
                 primary_view.model,
@@ -718,21 +749,36 @@ class IndexTTS2:
                 self.semantic_mean = self.semantic_mean.to(self.ref_device)
                 self.semantic_std = self.semantic_std.to(self.ref_device)
 
-        semantic_codec = build_semantic_codec(self.cfg.semantic_codec)
         semantic_code_ckpt = os.path.join(self.model_dir, "semantic_codec/model.safetensors")
-        safetensors.torch.load_model(semantic_codec, semantic_code_ckpt)
-        if self.cpu_offload_enabled or self.no_torch_cuda:
-            from indextts.utils.cpu_offload import strip_semantic_codec_decoder
-            self.semantic_codec = strip_semantic_codec_decoder(semantic_codec)
+        campplus_ckpt_path = os.path.join(self.model_dir, "campplus/campplus_cn_common.bin")
+        if self.ref_aux_engine_mode == "cuda":
+            from indextts.s2mel.cuda_ref_aux_engine import CudaRefAuxEngine
+            self.cuda_ref_aux_engine = CudaRefAuxEngine.from_pretrained(
+                semantic_code_ckpt,
+                campplus_ckpt_path,
+                max_sem_frames=int(os.environ.get("REF_AUX_MAX_SEM_FRAMES", "2048")),
+                max_fbank_frames=int(os.environ.get("REF_AUX_MAX_FBANK_FRAMES", "4096")),
+            )
+            self.semantic_codec = None
             logger.info(
-                f">> semantic_codec offloaded to CPU (dead decoder stripped, 0 MiB VRAM): {semantic_code_ckpt}"
+                f">> CudaRefAuxEngine ready (RepCodec 12L+FVQ + CAMPPlus DTDNN, zero PyTorch CUDA, "
+                f"VRAM={self.cuda_ref_aux_engine.vram_bytes / (1024*1024):.1f} MiB)"
             )
         else:
-            self.semantic_codec = semantic_codec.to(self.device)
-            if self.is_fp16:
-                _half_with_fp32_layernorm(self.semantic_codec)
-            self.semantic_codec.eval()
-            logger.info('>> semantic_codec weights restored from: {}'.format(semantic_code_ckpt))
+            semantic_codec = build_semantic_codec(self.cfg.semantic_codec)
+            safetensors.torch.load_model(semantic_codec, semantic_code_ckpt)
+            if self.ref_aux_engine_mode == "cpu" or self.cpu_offload_enabled or self.no_torch_cuda:
+                from indextts.utils.cpu_offload import strip_semantic_codec_decoder
+                self.semantic_codec = strip_semantic_codec_decoder(semantic_codec)
+                logger.info(
+                    f">> semantic_codec offloaded to CPU (dead decoder stripped, 0 MiB VRAM): {semantic_code_ckpt}"
+                )
+            else:
+                self.semantic_codec = semantic_codec.to(self.device)
+                if self.is_fp16:
+                    _half_with_fp32_layernorm(self.semantic_codec)
+                self.semantic_codec.eval()
+                logger.info('>> semantic_codec weights restored from: {}'.format(semantic_code_ckpt))
 
         s2mel_path = os.path.join(self.model_dir, self.cfg.s2mel_checkpoint)
         self._s2mel_bf16 = False
@@ -803,15 +849,17 @@ class IndexTTS2:
             self.s2mel.eval()
             logger.info(f">> s2mel weights restored from: {s2mel_path}")
 
-        # load campplus_model
-        campplus_ckpt_path = os.path.join(self.model_dir, "campplus/campplus_cn_common.bin")
-        campplus_model = CAMPPlus(feat_dim=80, embedding_size=192)
-        campplus_model.load_state_dict(torch.load(campplus_ckpt_path, map_location="cpu"))
-        self.campplus_model = campplus_model.to(self.ref_device)
-        if self.is_fp16 and self.ref_device != "cpu":
-            _half_with_fp32_layernorm(self.campplus_model)
-        self.campplus_model.eval()
-        logger.info(f">> campplus_model weights restored from: {campplus_ckpt_path} ({self.ref_device})")
+        # load campplus_model (skipped when CudaRefAuxEngine already owns it on GPU)
+        if self.cuda_ref_aux_engine is not None:
+            self.campplus_model = None
+        else:
+            campplus_model = CAMPPlus(feat_dim=80, embedding_size=192)
+            campplus_model.load_state_dict(torch.load(campplus_ckpt_path, map_location="cpu"))
+            self.campplus_model = campplus_model.to(self.ref_device)
+            if self.is_fp16 and self.ref_device != "cpu":
+                _half_with_fp32_layernorm(self.campplus_model)
+            self.campplus_model.eval()
+            logger.info(f">> campplus_model weights restored from: {campplus_ckpt_path} ({self.ref_device})")
 
         bigvgan_name = self.cfg.vocoder.name
         bigvgan_dir = os.path.join(self.model_dir, "bigvgan")
@@ -957,6 +1005,8 @@ class IndexTTS2:
         s2mel_vram_mib = round(self.cuda_s2mel_engine.vram_bytes / (1024 * 1024), 1) if self.cuda_s2mel_engine is not None else 0.0
         vocoder_vram_mib = round(self.cuda_bigvgan_engine.vram_bytes / (1024 * 1024), 1) if self.cuda_bigvgan_engine is not None else 0.0
         w2v_vram_mib = round(self.cuda_w2v_engine.vram_bytes / (1024 * 1024), 1) if self.cuda_w2v_engine is not None else 0.0
+        conformer_vram_mib = round(self.cuda_conformer_engine.vram_bytes / (1024 * 1024), 1) if self.cuda_conformer_engine is not None else 0.0
+        ref_aux_vram_mib = round(self.cuda_ref_aux_engine.vram_bytes / (1024 * 1024), 1) if self.cuda_ref_aux_engine is not None else 0.0
         return {
             "mode": "dual" if self.dual_mode else "single",
             "gpt_engine": self.gpt_engine_mode,
@@ -965,6 +1015,8 @@ class IndexTTS2:
             "s2mel_mode": self.s2mel_mode if self.cuda_s2mel_engine is not None else "torch",
             "vocoder_engine": self.vocoder_engine_mode,
             "w2v_engine": self.w2v_engine_mode,
+            "conformer_engine": self.conformer_engine_mode,
+            "ref_aux_engine": self.ref_aux_engine_mode,
             "cpu_offload": self.cpu_offload_enabled,
             "full_cuda": self.full_cuda,
             "no_torch_cuda": self.no_torch_cuda,
@@ -973,7 +1025,12 @@ class IndexTTS2:
                 "s2mel": s2mel_vram_mib,
                 "vocoder": vocoder_vram_mib,
                 "w2v": w2v_vram_mib,
-                "total_engines": round(gpt_vram_mib + s2mel_vram_mib + vocoder_vram_mib + w2v_vram_mib, 1),
+                "conformer": conformer_vram_mib,
+                "ref_aux": ref_aux_vram_mib,
+                "total_engines": round(
+                    gpt_vram_mib + s2mel_vram_mib + vocoder_vram_mib
+                    + w2v_vram_mib + conformer_vram_mib + ref_aux_vram_mib, 1
+                ),
             },
             "phoneme_guard": self.phoneme_guard is not None,
             "engines": status,
@@ -1005,6 +1062,18 @@ class IndexTTS2:
                 logger.info(">> shut down CudaW2vBertEngine")
             except Exception:
                 logger.exception(">> failed to shut down CudaW2vBertEngine")
+        if self.cuda_conformer_engine is not None:
+            try:
+                self.cuda_conformer_engine.close()
+                logger.info(">> shut down CudaConformerEngine")
+            except Exception:
+                logger.exception(">> failed to shut down CudaConformerEngine")
+        if self.cuda_ref_aux_engine is not None:
+            try:
+                self.cuda_ref_aux_engine.close()
+                logger.info(">> shut down CudaRefAuxEngine")
+            except Exception:
+                logger.exception(">> failed to shut down CudaRefAuxEngine")
         engines = [(name, view.model.llm) for name, view in self.views.items()]
         if self.qwen_emo is not None:
             engines.append(("qwen_emo", self.qwen_emo.model))
@@ -1083,7 +1152,11 @@ class IndexTTS2:
         spk_cond_emb = self.get_emb(input_features, attention_mask).to(self.device)
         spk_cond_emb_gpt = spk_cond_emb.to(self.gpt_device)
 
-        _, S_ref = self.semantic_codec.quantize(spk_cond_emb)
+        if self.cuda_ref_aux_engine is not None:
+            _, S_ref = self.cuda_ref_aux_engine.semantic_quantize(spk_cond_emb)
+            S_ref = S_ref.to(self.device)
+        else:
+            _, S_ref = self.semantic_codec.quantize(spk_cond_emb)
         ref_mel = self.mel_fn(audio_22k.to(self.device).float())
         if self.dtype is not None:
             ref_mel = ref_mel.to(self.dtype)
@@ -1095,7 +1168,10 @@ class IndexTTS2:
         feat = feat - feat.mean(dim=0, keepdim=True)
         if self.dtype is not None:
             feat = feat.to(self.dtype)
-        style = self.campplus_model(feat.unsqueeze(0)).to(self.device)
+        if self.cuda_ref_aux_engine is not None:
+            style = self.cuda_ref_aux_engine.campplus_forward(feat.unsqueeze(0)).to(self.device)
+        else:
+            style = self.campplus_model(feat.unsqueeze(0)).to(self.device)
 
         if self.cuda_s2mel_engine is not None:
             with self._s2mel_lock:
@@ -1112,8 +1188,16 @@ class IndexTTS2:
         # GPT conditioning latent + base emotion vector (pure function of reference wav).
         # Length semantics (shape[-1]) intentionally match the original call sites.
         cond_lengths_gpt = torch.tensor([spk_cond_emb.shape[-1]], device=self.gpt_device)
-        cond_latent = self.gpt.get_conditioning(spk_cond_emb_gpt.transpose(1, 2), cond_lengths_gpt)
-        emovec = self.gpt.get_emovec(spk_cond_emb_gpt, cond_lengths_gpt)
+        if self.cuda_conformer_engine is not None:
+            cond_latent = self.cuda_conformer_engine.get_conditioning(
+                spk_cond_emb_gpt, cond_lengths=cond_lengths_gpt
+            ).to(self.gpt_device)
+            emovec = self.cuda_conformer_engine.get_emovec(
+                spk_cond_emb_gpt, cond_lengths=cond_lengths_gpt
+            ).to(self.gpt_device)
+        else:
+            cond_latent = self.gpt.get_conditioning(spk_cond_emb_gpt.transpose(1, 2), cond_lengths_gpt)
+            emovec = self.gpt.get_emovec(spk_cond_emb_gpt, cond_lengths_gpt)
 
         return {
             "spk_cond_emb": spk_cond_emb,

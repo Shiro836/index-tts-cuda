@@ -26,5 +26,9 @@ csrc/bigvgan_engine/*.so
 csrc/bigvgan_engine/*.o
 csrc/w2v_engine/*.so
 csrc/w2v_engine/*.o
+csrc/conformer_engine/*.so
+csrc/conformer_engine/*.o
+csrc/ref_aux_engine/*.so
+csrc/ref_aux_engine/*.o
 indextts/s2mel/modules/bigvgan/alias_free_activation/cuda/build/
 *.pyc
