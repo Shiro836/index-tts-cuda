@@ -1066,10 +1066,16 @@ class IndexTTS2:
     def _compute_ref(self, audio_path):
         """Compute all conditioning derived from a reference wav (the per-speaker,
         per-request-invariant part of the old infer() preamble)."""
-        audio, sr = librosa.load(audio_path)
-        audio = torch.tensor(audio).unsqueeze(0)
-        audio_22k = torchaudio.transforms.Resample(sr, 22050)(audio)
-        audio_16k = torchaudio.transforms.Resample(sr, 16000)(audio)
+        try:
+            import soundfile as sf
+            audio_np, sr = sf.read(audio_path, dtype="float32", always_2d=False)
+            if audio_np.ndim > 1:
+                audio_np = audio_np.mean(axis=1)
+        except Exception:
+            audio_np, sr = librosa.load(audio_path, sr=None, mono=True)
+        audio = torch.from_numpy(np.ascontiguousarray(audio_np, dtype=np.float32)).unsqueeze(0)
+        audio_22k = audio if sr == 22050 else torchaudio.transforms.Resample(sr, 22050)(audio)
+        audio_16k = audio if sr == 16000 else torchaudio.transforms.Resample(sr, 16000)(audio)
 
         inputs = self.extract_features(audio_16k, sampling_rate=16000, return_tensors="pt")
         input_features = inputs["input_features"].to(self.ref_device)
