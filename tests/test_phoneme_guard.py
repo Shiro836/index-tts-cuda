@@ -2,10 +2,13 @@ import numpy as np
 import torch
 
 from indextts.utils.phoneme_guard import (
+    CodePhonemeGuardModel,
     PhoneticScanner,
     bleep_tensor,
     bleep_waveform,
+    extract_phone_events_np,
     mark_censored_words,
+    scan_event_spans,
 )
 
 SYMBOLS = [
@@ -122,3 +125,83 @@ def test_head_rejects_short_false_spikes_and_keeps_sustained_slurs():
     hits = sc.scan(ipa, sp, ["nword", "rslur"])
     assert len(hits) == 1
     assert hits[0]["label"] == "nword"
+
+
+def test_phone_event_extraction_rejects_low_speech_hiss_and_preserves_phones():
+    # Pure 75%-blank static hiss (like "HHHHH..." cancer prompts) must produce 0 events
+    T = 50
+    probs = np.full((T, len(SYMBOLS)), 0.25 / (len(SYMBOLS) - 1), dtype=np.float32)
+    probs[:, 0] = 0.75
+    ev, sp, top = extract_phone_events_np(np.log(probs))
+    assert ev.shape == (0, 2 * (len(SYMBOLS) - 1) + 3)
+    assert sp.shape == (0, 2)
+    assert top.shape == (0,)
+
+    # Real speech phones survive with exact 50 Hz frame spans and sqrt(q) features
+    lp = _synth_lp(["n", "ɪ", "g", "ə"])
+    ev2, sp2, top2 = extract_phone_events_np(lp)
+    assert ev2.shape == (4, 2 * (len(SYMBOLS) - 1) + 3)
+    assert [SYMBOLS[int(i)] for i in top2] == ["n", "ɪ", "g", "ə"]
+    P = len(SYMBOLS) - 1
+    assert np.allclose(ev2[:, P:2 * P], np.sqrt(np.clip(ev2[:, :P], 0.0, 1.0)), atol=1e-5)
+
+
+def test_scan_event_spans_breaks_across_silence_gap_and_gates_secondary_classes():
+    labels = ["nword", "fslur", "cslur", "kslur", "slur_ru", "slur_es"]
+    # Two disconnected 2-event bursts separated by 30 frames (600 ms > 360 ms gap) must NOT merge!
+    ev_p = np.zeros((4, 6), dtype=np.float32)
+    ev_p[:, 0] = 0.95
+    ev_sp = np.array([[5, 6], [7, 8], [38, 39], [40, 41]], dtype=np.int32)
+    assert scan_event_spans(ev_p, ev_sp, labels) == []
+
+    # 3-event contiguous nword -> caught
+    ev_sp_close = np.array([[5, 6], [7, 8], [10, 11], [40, 41]], dtype=np.int32)
+    hits = scan_event_spans(ev_p, ev_sp_close, labels)
+    assert len(hits) == 1 and hits[0]["label"] == "nword"
+    assert hits[0]["start"] == 0.1 and hits[0]["end"] == 0.22
+
+    # 3-event secondary kslur -> rejected (requires 4 events), 4-event -> caught
+    ev_p2 = np.zeros((4, 6), dtype=np.float32)
+    ev_p2[:3, 3] = 0.95
+    ev_sp4 = np.array([[5, 6], [7, 8], [10, 11], [13, 14]], dtype=np.int32)
+    assert scan_event_spans(ev_p2, ev_sp4, labels) == []
+    ev_p2[3, 3] = 0.90
+    hits2 = scan_event_spans(ev_p2, ev_sp4, labels)
+    assert len(hits2) == 1 and hits2[0]["label"] == "kslur"
+
+
+def test_phone_event_tcn_model_cpu_forward_and_int8_quantization():
+    from indextts.utils.cpu_offload import quantize_guard_or_aligner_cpu
+
+    m = CodePhonemeGuardModel(
+        vocab_size=len(SYMBOLS),
+        d_model=64,
+        n_layers=2,
+        n_heads=4,
+        ff=128,
+        n_slur_classes=6,
+        slur_head_type="phone_event_tcn",
+        tcn_dim=32,
+        tcn_dilations=(1, 2, 2, 1),
+    ).eval()
+    codes = torch.randint(0, 8192, (80,), dtype=torch.long)
+    ipa_fp32, ev_fp32, sp_fp32 = m.predict_events(codes)
+    assert ipa_fp32.shape == (80, len(SYMBOLS))
+    assert ev_fp32.ndim == 2 and ev_fp32.shape[1] == 6
+
+    m_q = quantize_guard_or_aligner_cpu(m, use_int8=True)
+    ipa_q, ev_q, sp_q = m_q.predict_events(codes)
+    assert ipa_q.shape == (80, len(SYMBOLS))
+    assert ev_q.ndim == 2 and ev_q.shape[1] == 6
+
+
+def test_mark_censored_words_does_not_bleed_into_adjacent_clean_words():
+    words = [
+        {"word": "hello", "start": 0.0, "end": 0.25},
+        {"word": "slur", "start": 0.26, "end": 0.56},
+        {"word": "world", "start": 0.57, "end": 0.90},
+    ]
+    mark_censored_words(words, [{"start": 0.26, "end": 0.56}])
+    assert not words[0].get("censored")
+    assert words[1].get("censored") is True
+    assert not words[2].get("censored")
